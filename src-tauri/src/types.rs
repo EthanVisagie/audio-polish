@@ -28,25 +28,6 @@ impl Preset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RoomTone {
-    Natural,
-    Balanced,
-    Full,
-}
-
-impl RoomTone {
-    /// Residual room-tone mix factor applied to (original - cleaned) for phase-aligned models.
-    pub fn room_mix_factor(&self) -> f32 {
-        match self {
-            RoomTone::Natural => 0.10,
-            RoomTone::Balanced => 0.04,
-            RoomTone::Full => 0.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ListenMode {
     Original,
     Cleaned,
@@ -149,7 +130,7 @@ pub struct PlaybackState {
     pub playing: bool,
     pub position_sec: f64,
     pub mode: ListenMode,
-    pub room_tone: RoomTone,
+    pub strength: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

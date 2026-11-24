@@ -16,14 +16,13 @@ import type {
   ModelStatus,
   Preset,
   PreviewResult,
-  RoomTone,
 } from "./types";
 
 type View = "drop" | "workspace" | "done";
 
 const pctOf = (p: number) => (p <= 1 ? p * 100 : p);
 const isPreset = (v: unknown): v is Preset => v === "isolate" || v === "enhance" || v === "rescue";
-const isRoomTone = (v: unknown): v is RoomTone => v === "natural" || v === "balanced" || v === "full";
+const isStrength = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
 const isLoopSec = (v: unknown): v is number => typeof v === "number" && LOOPS.some((l) => l.s === v);
 
 function previewCacheKey(mediaPath: string, durationSec: number, preset: Preset, start: number, loop: number) {
@@ -39,7 +38,7 @@ export default function App() {
   const [view, setView] = useState<View>("drop");
   const [media, setMedia] = useState<MediaInfo | null>(null);
   const [preset, setPreset] = useState<Preset>(() => loadPref("preset", isPreset, "enhance"));
-  const [roomTone, setRoomTone] = useState<RoomTone>(() => loadPref("roomTone", isRoomTone, "full"));
+  const [strength, setStrength] = useState<number>(() => Math.round(loadPref("strength", isStrength, 100)));
   const [listenMode, setListenMode] = useState<ListenMode>("cleaned");
   const [loopSec, setLoopSec] = useState<number>(() => loadPref("loopSec", isLoopSec, 10));
   const [bracketStart, setBracketStart] = useState(0);
@@ -76,8 +75,10 @@ export default function App() {
   bracketStartRef.current = bracketStart;
   const resultRef = useRef<CleanResult | null>(result);
   resultRef.current = result;
-  const roomToneRef = useRef<RoomTone>(roomTone);
-  roomToneRef.current = roomTone;
+  const strengthRef = useRef<number>(strength);
+  strengthRef.current = strength;
+  const strengthSendingRef = useRef(false);
+  const strengthPendingRef = useRef<number | null>(null);
   const listenModeRef = useRef<ListenMode>(listenMode);
   listenModeRef.current = listenMode;
   const exportLockRef = useRef(false);
@@ -238,7 +239,7 @@ export default function App() {
         setPreviewLoading(false);
         await api.playbackControl("set_loop", true).catch(() => {});
         if (seq !== previewSeq.current) return;
-        await api.playbackControl("set_room_tone", roomToneRef.current).catch(() => {});
+        await api.playbackControl("set_strength", strengthRef.current / 100).catch(() => {});
         if (seq !== previewSeq.current) return;
         const s = await api.playbackControl("set_mode", listenModeRef.current).catch(() => null);
         if (seq !== previewSeq.current) return;
@@ -301,10 +302,26 @@ export default function App() {
     setListenMode(m);
     void pc("set_mode", m);
   };
-  const changeTone = (r: RoomTone) => {
-    setRoomTone(r);
-    savePref("roomTone", r);
-    void pc("set_room_tone", r);
+  const flushStrengthIpc = useCallback(async () => {
+    if (strengthSendingRef.current) return;
+    strengthSendingRef.current = true;
+    try {
+      while (strengthPendingRef.current !== null) {
+        const next = strengthPendingRef.current;
+        strengthPendingRef.current = null;
+        await api.playbackControl("set_strength", next / 100).catch(() => {});
+      }
+    } finally {
+      strengthSendingRef.current = false;
+    }
+  }, []);
+
+  const changeStrength = (s: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(s)));
+    setStrength(clamped);
+    savePref("strength", clamped);
+    strengthPendingRef.current = clamped;
+    void flushStrengthIpc();
   };
   const changeLoop = (s: number) => {
     setLoopSec(s);
@@ -375,7 +392,7 @@ export default function App() {
     setEtaSec(null);
     void pc("pause");
     try {
-      const r = await api.cleanAudio(preset, roomTone, settings);
+      const r = await api.cleanAudio(preset, strength / 100, settings);
       setResult(r);
       setView("done");
     } catch (e) {
@@ -482,7 +499,14 @@ export default function App() {
   const kb = useRef<(e: KeyboardEvent) => void>(() => {});
   kb.current = (e) => {
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    if (
+      t &&
+      (t.tagName === "TEXTAREA" ||
+        t.isContentEditable ||
+        (t instanceof HTMLInputElement && t.type !== "range"))
+    ) {
+      return;
+    }
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
 
@@ -541,7 +565,7 @@ export default function App() {
 
     if (e.key === " ") {
       e.preventDefault();
-      if (t?.tagName === "BUTTON") t.blur();
+      if (t?.tagName === "BUTTON" || (t instanceof HTMLInputElement && t.type === "range")) t.blur();
       togglePlay();
     } else if (key === "a") {
       if (!e.repeat && listenMode !== "original") {
@@ -617,7 +641,7 @@ export default function App() {
           <WorkspaceView
             media={media}
             preset={preset}
-            roomTone={roomTone}
+            strength={strength}
             listenMode={listenMode}
             loopSec={loopSec}
             bracketStart={bracketStart}
@@ -632,7 +656,7 @@ export default function App() {
             cachedPresets={cachedPresets}
             models={models}
             onPreset={onPreset}
-            onRoomTone={changeTone}
+            onStrength={changeStrength}
             onListenMode={changeListen}
             onLoop={changeLoop}
             onSeek={seek}

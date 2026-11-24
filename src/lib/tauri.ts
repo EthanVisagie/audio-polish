@@ -15,7 +15,6 @@ import type {
   PreviewProgressEvent,
   PreviewResult,
   Preset,
-  RoomTone,
 } from "../types";
 
 export const isTauri = (): boolean => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -39,12 +38,12 @@ export const loadSampleClip = () => call<MediaInfo>("load_sample_clip");
 export const renderPreview = (preset: Preset, startSec: number, durationSec: number) =>
   call<PreviewResult>("render_preview", { preset, startSec, durationSec });
 
-export type PlaybackAction = "play" | "pause" | "seek" | "set_mode" | "set_room_tone" | "set_loop";
+export type PlaybackAction = "play" | "pause" | "seek" | "set_mode" | "set_strength" | "set_loop";
 export const playbackControl = (action: PlaybackAction, value: number | string | boolean | null = null) =>
   call<PlaybackState>("playback_control", { action, value });
 
-export const cleanAudio = (preset: Preset, roomTone: RoomTone, settings: ExportSettings) =>
-  call<CleanResult>("clean_audio", { preset, roomTone, settings });
+export const cleanAudio = (preset: Preset, strength: number, settings: ExportSettings) =>
+  call<CleanResult>("clean_audio", { preset, strength, settings });
 export const cancelActiveJob = () => call<void>("cancel_active_job");
 export const copyFileToClipboard = (path: string) => call<void>("copy_file_to_clipboard", { path });
 export const exportSaveAs = (sourcePath: string, destPath: string) =>

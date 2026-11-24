@@ -1,5 +1,4 @@
 export type Preset = "isolate" | "enhance" | "rescue";
-export type RoomTone = "natural" | "balanced" | "full";
 export type ListenMode = "original" | "cleaned" | "noise";
 export type OutputLocationMode = "next_to_source" | "cleaned_subfolder";
 
@@ -69,7 +68,7 @@ export interface PlaybackState {
   playing: boolean;
   position_sec: number;
   mode: ListenMode;
-  room_tone: RoomTone;
+  strength: number;
 }
 
 export interface CleanProgressEvent {

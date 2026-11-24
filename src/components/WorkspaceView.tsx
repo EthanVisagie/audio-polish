@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { ChevronDown, Download, Headphones, Pause, Play, RotateCw } from "lucide-react";
 import WaveformCanvas from "./WaveformCanvas";
 import { MOD } from "../lib/platform";
-import type { ListenMode, MediaInfo, ModelStatus, Preset, PreviewResult, RoomTone } from "../types";
+import type { ListenMode, MediaInfo, ModelStatus, Preset, PreviewResult } from "../types";
 
 interface Props {
   media: MediaInfo;
   preset: Preset;
-  roomTone: RoomTone;
+  strength: number;
   listenMode: ListenMode;
   loopSec: number;
   bracketStart: number;
@@ -22,7 +22,7 @@ interface Props {
   cachedPresets: Preset[];
   models: ModelStatus[];
   onPreset: (p: Preset) => void;
-  onRoomTone: (r: RoomTone) => void;
+  onStrength: (s: number) => void;
   onListenMode: (m: ListenMode) => void;
   onLoop: (s: number) => void;
   onSeek: (t: number) => void;
@@ -39,11 +39,6 @@ export const PRESETS: { id: Preset; label: string }[] = [
   { id: "isolate", label: "Isolate Voice" },
   { id: "enhance", label: "Clean & Enhance" },
   { id: "rescue", label: "Full Rescue" },
-];
-const TONES: { id: RoomTone; label: string }[] = [
-  { id: "natural", label: "Natural" },
-  { id: "balanced", label: "Bal" },
-  { id: "full", label: "Full" },
 ];
 export const LOOPS = [
   { s: 10, label: "10s" },
@@ -208,9 +203,36 @@ export default function WorkspaceView(p: Props) {
           })}
         </div>
 
-        <div className="roomtone" style={{ visibility: p.preset === "rescue" ? "hidden" : "visible" }}>
-          <span className="roomtone-label">Room Tone</span>
-          <Seg value={p.roomTone} options={TONES} onChange={p.onRoomTone} />
+        <div className="strength">
+          <div className="strength-head">
+            <span
+              className="strength-label"
+              title="Double-click to reset to 100%"
+              onDoubleClick={() => p.onStrength(100)}
+            >
+              Strength
+            </span>
+            <span
+              className="strength-val mono tnum"
+              title="Double-click to reset to 100%"
+              onDoubleClick={() => p.onStrength(100)}
+            >
+              {p.strength}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={p.strength}
+            aria-label="Cleanup strength"
+            aria-valuetext={`${p.strength}%`}
+            className="strength-slider"
+            style={{ "--s": `${p.strength}%` } as React.CSSProperties}
+            onChange={(e) => p.onStrength(Number(e.target.value))}
+            onDoubleClick={() => p.onStrength(100)}
+          />
         </div>
 
         <button
@@ -241,6 +263,7 @@ export default function WorkspaceView(p: Props) {
             preview={p.preview}
             previewLoading={p.previewLoading}
             previewProgress={p.previewProgress}
+            strength={p.strength}
             listenMode={p.listenMode}
             bracketStart={p.bracketStart}
             loopSec={p.loopSec}

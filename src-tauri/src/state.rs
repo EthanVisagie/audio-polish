@@ -22,12 +22,15 @@ pub struct CachedPreview {
     pub orig_samples: Vec<f32>,
     pub clean_samples: Vec<f32>,
     pub noise_samples: Vec<f32>,
+    /// Precomputed STFT original-phase spectral buffer for real-time 0–99% blending on Full Rescue (Sidon).
+    pub blend_samples: Option<Vec<f32>>,
     pub sample_rate: u32,
 }
 
 impl CachedPreview {
     pub fn approx_bytes(&self) -> usize {
-        (self.orig_samples.len() + self.clean_samples.len() + self.noise_samples.len())
+        let blend_len = self.blend_samples.as_ref().map_or(0, Vec::len);
+        (self.orig_samples.len() + self.clean_samples.len() + self.noise_samples.len() + blend_len)
             * std::mem::size_of::<f32>()
     }
 }
@@ -279,6 +282,7 @@ mod tests {
             orig_samples: vec![0.0; samples],
             clean_samples: vec![0.0; samples],
             noise_samples: vec![0.0; samples],
+            blend_samples: None,
             sample_rate: 48_000,
         }
     }

@@ -1,4 +1,5 @@
-use crate::types::{ListenMode, PlaybackState, RoomTone};
+use crate::dsp;
+use crate::types::{ListenMode, PlaybackState};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,13 +8,15 @@ use std::sync::Arc;
 /// Thread-safe shared audio playback state read directly by the cpal audio callback.
 struct AudioShared {
     sample_rate: u32,
-    /// Original 48 kHz mono float32 samples for the loaded playback window.
+    /// Original 48 kHz mono float32 samples for the loaded playback window (aligned to clean).
     orig: Vec<f32>,
     /// Cleaned 48 kHz mono float32 samples (lag-aligned to orig when phase-coherent).
     clean: Vec<f32>,
     /// Noise-only residual (orig_aligned - clean) for Isolate Voice.
     noise: Vec<f32>,
-    /// Whether Room Tone blending is valid for the active preset (false for Sidon).
+    /// Precomputed STFT original-phase target buffer (`|STFT(sidon)| × ∠Original`) for 0..99% Full Rescue blending.
+    blend_clean: Option<Vec<f32>>,
+    /// Whether time-domain dry/wet blending is phase-coherent (`true` for Isolate/Enhance, `false` for Sidon).
     phase_coherent: bool,
     /// Linear gain multiplier applied to `clean` during A/B preview for speech-gated LUFS matching.
     clean_gain_linear: f32,
@@ -30,7 +33,11 @@ struct AudioShared {
     prev_mode: ListenMode,
     /// Crossfade progress (0..CROSSFADE_SAMPLES) on mode changes for click-free A/B switches.
     xfade_pos: usize,
-    room_tone: RoomTone,
+    /// Normalized cleaning strength in `0.0..=1.0` (`1.0` = 100% full clean).
+    strength: f32,
+    /// Continuous 0..1 crossfade state slewing smoothly between STFT original-phase (0.0) and pure Sidon (1.0),
+    /// preventing discontinuities even when rapidly reversing across the 99% <-> 100% boundary.
+    sidon_full_mix: f32,
     /// Monotonic generations committed to this player so stale background jobs can never overwrite newer audio.
     applied_media_gen: u64,
     applied_preview_gen: u64,
@@ -47,18 +54,35 @@ impl AudioShared {
         match mode {
             ListenMode::Original => orig,
             ListenMode::Cleaned => {
-                let blended = if self.phase_coherent {
-                    let mix = self.room_tone.room_mix_factor();
-                    if mix > 0.0 {
-                        clean + mix * (orig - clean)
+                let c_matched = clean * self.clean_gain_linear;
+                let dry = dsp::perceptual_dry_mix(self.strength);
+                let out = if self.phase_coherent {
+                    if dry > 0.0 {
+                        c_matched + dry * (orig - c_matched)
                     } else {
-                        clean
+                        c_matched
                     }
                 } else {
-                    clean
+                    let stft_full = self
+                        .blend_clean
+                        .as_ref()
+                        .and_then(|v| v.get(idx).copied())
+                        .unwrap_or(c_matched);
+                    let stft_blended = if dry > 0.0 {
+                        stft_full + dry * (orig - stft_full)
+                    } else {
+                        stft_full
+                    };
+                    let m = self.sidon_full_mix;
+                    if m >= 0.9999 {
+                        c_matched
+                    } else if m <= 0.0001 {
+                        stft_blended
+                    } else {
+                        stft_blended * (1.0 - m) + c_matched * m
+                    }
                 };
-                // Apply speech-gated preview level match and soft safety clamp
-                (blended * self.clean_gain_linear).clamp(-0.98, 0.98)
+                out.clamp(-0.98, 0.98)
             }
             ListenMode::Noise => {
                 let n = self.noise.get(idx).copied().unwrap_or(orig - clean);
@@ -97,6 +121,15 @@ impl AudioShared {
             self.prev_mode = self.mode;
             self.sample_for_mode(idx, self.mode)
         };
+        let target_full = if self.strength >= 0.995 { 1.0_f32 } else { 0.0_f32 };
+        let step = 1.0_f32 / CROSSFADE_SAMPLES as f32;
+        if (self.sidon_full_mix - target_full).abs() <= step {
+            self.sidon_full_mix = target_full;
+        } else if self.sidon_full_mix < target_full {
+            self.sidon_full_mix += step;
+        } else {
+            self.sidon_full_mix -= step;
+        }
         self.cursor += 1;
         out
     }
@@ -116,6 +149,7 @@ impl AudioPlayer {
             orig: Vec::new(),
             clean: Vec::new(),
             noise: Vec::new(),
+            blend_clean: None,
             phase_coherent: true,
             clean_gain_linear: 1.0,
             window_start_sec: 0.0,
@@ -127,7 +161,8 @@ impl AudioPlayer {
             mode: ListenMode::Cleaned,
             prev_mode: ListenMode::Cleaned,
             xfade_pos: CROSSFADE_SAMPLES,
-            room_tone: RoomTone::Full,
+            strength: 1.0,
+            sidon_full_mix: 1.0,
             applied_media_gen: 0,
             applied_preview_gen: 0,
             pending_seek_sec: None,
@@ -233,6 +268,7 @@ impl AudioPlayer {
         orig: Vec<f32>,
         clean: Vec<f32>,
         noise: Vec<f32>,
+        blend_clean: Option<Vec<f32>>,
         phase_coherent: bool,
         gain_match_db: f32,
         preserve_playing: bool,
@@ -260,8 +296,10 @@ impl AudioPlayer {
         g.orig = orig;
         g.clean = clean;
         g.noise = noise;
+        g.blend_clean = blend_clean;
         g.phase_coherent = phase_coherent;
         g.clean_gain_linear = 10f32.powf(gain_match_db / 20.0);
+        g.sidon_full_mix = if g.strength >= 0.995 { 1.0 } else { 0.0 };
         g.loop_start = 0;
         g.loop_end = len;
 
@@ -341,9 +379,17 @@ impl AudioPlayer {
         Self::snapshot(&g)
     }
 
-    pub fn set_room_tone(&self, room_tone: RoomTone) -> PlaybackState {
+    pub fn set_strength(&self, strength: f32) -> PlaybackState {
         let mut g = self.shared.lock();
-        g.room_tone = room_tone;
+        let s = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        g.strength = s;
+        if !g.playing {
+            g.sidon_full_mix = if s >= 0.995 { 1.0 } else { 0.0 };
+        }
         Self::snapshot(&g)
     }
 
@@ -364,7 +410,7 @@ impl AudioPlayer {
             playing: g.playing,
             position_sec: pos,
             mode: g.mode,
-            room_tone: g.room_tone,
+            strength: g.strength,
         }
     }
 }

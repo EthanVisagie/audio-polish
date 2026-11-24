@@ -10,7 +10,7 @@ use crate::state::{AppState, CachedPreview, LoadedMediaSession, PreviewCacheKey}
 use crate::types::{
     CleanProgressEvent, CleanResult, ExportSettings, HardwareStatus, ListenMode, MediaInfo,
     ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset, PreviewProgressEvent,
-    PreviewResult, RoomTone,
+    PreviewResult,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -165,6 +165,7 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
         initial_orig,
         initial_clean,
         initial_noise,
+        None,
         true,
         0.0,
         false,
@@ -259,6 +260,7 @@ async fn render_preview(
                 cached.orig_samples,
                 cached.clean_samples,
                 cached.noise_samples,
+                cached.blend_samples,
                 phase_coherent,
                 cached.result.gain_match_db,
                 true,
@@ -368,26 +370,30 @@ async fn render_preview(
         let lag_samples = if phase_coherent {
             dsp::estimate_lag_samples(&orig_trim, &clean_trim, 24)
         } else {
-            0
+            dsp::estimate_envelope_lag_samples(&orig_trim, &clean_trim, out_sr, 40)
         };
 
-        let orig_aligned: Vec<f32> = if phase_coherent && lag_samples != 0 {
-            (0..common_len)
-                .map(|i| {
-                    let oi = i as i32 - lag_samples;
-                    if oi >= 0 && (oi as usize) < orig_trim.len() {
-                        orig_trim[oi as usize]
-                    } else {
-                        0.0
-                    }
-                })
-                .collect()
+        let orig_aligned = if lag_samples != 0 {
+            dsp::align_signal(&orig_trim, lag_samples, common_len)
         } else {
             orig_trim.clone()
         };
 
         let noise_samples = dsp::compute_noise_residual(&orig_trim, &clean_trim, lag_samples);
         let gain_match_db = dsp::compute_speech_gated_gain_db(&orig_aligned, &clean_trim, out_sr);
+        let clean_gain_lin = 10f32.powf(gain_match_db / 20.0);
+
+        // For Full Rescue (Sidon), precompute a single STFT original-phase buffer so dragging Strength 0..99%
+        // runs sample-by-sample in real time with zero comb-filtering or phase warping.
+        let blend_clean = if !phase_coherent {
+            let clean_matched: Vec<f32> = clean_trim.iter().map(|&s| s * clean_gain_lin).collect();
+            Some(dsp::stft_magnitude_with_orig_phase(
+                &orig_aligned,
+                &clean_matched,
+            ))
+        } else {
+            None
+        };
 
         let mut full_clean_bars = session.info.waveform_orig.clone();
         let mut full_noise_bars = vec![0.0_f32; WAVEFORM_BARS];
@@ -400,7 +406,6 @@ async fn render_preview(
         let b1 = b1.clamp(b0 + 1, WAVEFORM_BARS);
         let span = b1 - b0;
 
-        let clean_gain_lin = 10f32.powf(gain_match_db / 20.0);
         let clean_vis: Vec<f32> = clean_trim
             .iter()
             .map(|s| (s * clean_gain_lin).clamp(-1.0, 1.0))
@@ -439,6 +444,7 @@ async fn render_preview(
             orig_aligned.clone(),
             clean_trim.clone(),
             noise_samples.clone(),
+            blend_clean.clone(),
             phase_coherent,
             gain_match_db,
             true,
@@ -454,6 +460,7 @@ async fn render_preview(
                 orig_samples: orig_aligned,
                 clean_samples: clean_trim,
                 noise_samples,
+                blend_samples: blend_clean,
                 sample_rate: out_sr,
             },
         );
@@ -491,17 +498,11 @@ fn playback_control(
             };
             state.player.set_mode(mode)
         }
-        "set_room_tone" => {
+        "set_strength" => {
             let s = value
-                .and_then(|v| v.as_str().map(str::to_string))
-                .ok_or("set_room_tone requires string")?;
-            let rt = match s.as_str() {
-                "natural" => RoomTone::Natural,
-                "balanced" => RoomTone::Balanced,
-                "full" => RoomTone::Full,
-                other => return Err(format!("Unknown room tone: {other}")),
-            };
-            state.player.set_room_tone(rt)
+                .and_then(|v| v.as_f64())
+                .ok_or("set_strength requires numeric 0..1")?;
+            state.player.set_strength(s as f32)
         }
         "set_loop" => {
             let enabled = value
@@ -519,7 +520,7 @@ async fn clean_audio(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     preset: Preset,
-    room_tone: RoomTone,
+    strength: f32,
     settings: ExportSettings,
 ) -> Result<CleanResult, String> {
     let st = Arc::clone(state.inner());
@@ -603,18 +604,45 @@ async fn clean_audio(
 
         let (orig_samples, sr, _) = dsp::read_wav_f32(&session.working_wav)?;
         let (clean_samples, out_sr, _) = dsp::read_wav_f32(&raw_out_wav.0)?;
+        let clamped_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
-        let final_samples = if preset != Preset::Rescue && room_tone.room_mix_factor() > 0.0 {
+        let final_samples = if clamped_strength >= 0.999 {
+            clean_samples
+        } else if clamped_strength <= 0.001 {
+            orig_samples
+        } else if preset != Preset::Rescue {
             let lag = dsp::estimate_lag_samples(&orig_samples, &clean_samples, 24);
-            dsp::blend_room_tone(
+            let common = orig_samples.len().min(clean_samples.len());
+            let orig_al = dsp::align_signal(&orig_samples, lag, common);
+            let gain_db = dsp::compute_speech_gated_gain_db(
+                &orig_al,
+                &clean_samples[..common],
+                out_sr.max(sr),
+            );
+            dsp::blend_strength_phase_coherent(
                 &orig_samples,
                 &clean_samples,
                 lag,
-                room_tone.room_mix_factor(),
+                gain_db,
+                clamped_strength,
             )
         } else {
-            clean_samples
+            dsp::blend_strength_spectral(
+                &orig_samples,
+                &clean_samples,
+                out_sr.max(sr),
+                clamped_strength,
+                Some(&job_handle.cancel),
+            )?
         };
+
+        if job_handle.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
 
         let waveform_clean = dsp::compute_peaks(&final_samples, WAVEFORM_BARS);
         dsp::write_wav_f32(&blended_wav.0, &final_samples, out_sr.max(sr), 1)?;

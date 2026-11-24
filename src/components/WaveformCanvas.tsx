@@ -7,6 +7,7 @@ interface Props {
   preview: PreviewResult | null;
   previewLoading: boolean;
   previewProgress: number;
+  strength: number;
   listenMode: ListenMode;
   bracketStart: number;
   loopSec: number;
@@ -27,6 +28,13 @@ const CRIMSON = "#e13b3b";
 const CHIP_FONT = "500 10px 'JetBrains Mono', ui-monospace, Consolas, monospace";
 const DRAG_THRESHOLD_PX = 3;
 const INTRO_MS = 520;
+
+const perceptualDry = (s: number) => {
+  const c = Math.max(0, Math.min(1, s));
+  if (c >= 0.999) return 0;
+  if (c <= 0.001) return 1;
+  return Math.pow(10, (-30 * c) / 20) * (1 - Math.pow(c, 4));
+};
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const fmtShort = (s: number) => {
@@ -210,7 +218,13 @@ export default function WaveformCanvas(props: Props) {
         let target = ov;
         if (cleanBar) {
           const ci = Math.min(cleanArr.length - 1, Math.floor(frac * cleanArr.length));
-          target = Math.abs(cleanArr[Math.max(0, ci)] ?? 0);
+          const cv = Math.abs(cleanArr[Math.max(0, ci)] ?? 0);
+          if (p.listenMode === "cleaned") {
+            const dry = perceptualDry(p.strength / 100);
+            target = cv + dry * (ov - cv);
+          } else {
+            target = cv;
+          }
         }
         if (frac > introProg * 1.15 - 0.15) target = 0;
         disp[i] += (target - disp[i]) * kBars;
