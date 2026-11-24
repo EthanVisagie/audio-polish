@@ -11,6 +11,7 @@ interface Props {
   loopSec: number;
   bracketStart: number;
   preview: PreviewResult | null;
+  previewLoading: boolean;
   position: number;
   playing: boolean;
   cleaning: boolean;
@@ -134,7 +135,9 @@ export default function WorkspaceView(p: Props) {
         <div className="wave-wrap">
           <WaveformCanvas
             media={p.media}
+            preset={p.preset}
             preview={p.preview}
+            previewLoading={p.previewLoading}
             listenMode={p.listenMode}
             bracketStart={p.bracketStart}
             loopSec={p.loopSec}

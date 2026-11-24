@@ -52,12 +52,15 @@ pub fn find_model_path(preset: Preset, models_dir: &Path) -> Option<PathBuf> {
             .join(d.subdir)
             .join(d.filename),
     );
-    candidates.into_iter().find(|p| {
-        p.is_file()
-            && std::fs::metadata(p)
-                .map(|m| m.len() > 1_048_576)
-                .unwrap_or(false)
-    })
+    candidates
+        .into_iter()
+        .find(|p| {
+            p.is_file()
+                && std::fs::metadata(p)
+                    .map(|m| m.len() > 1_048_576)
+                    .unwrap_or(false)
+        })
+        .map(|p| crate::media::normalize_os_path(&p))
 }
 pub fn list_model_statuses(models_dir: &Path) -> Vec<ModelStatus> {
     [Preset::Isolate, Preset::Enhance, Preset::Rescue]
@@ -104,6 +107,7 @@ pub fn find_audiocpp_cli() -> Option<PathBuf> {
     e.push(dev.join("spike/bin/audiocpp/audiocpp_cli"));
     e.push(dev.join("spike/bin/audiocpp/audiocpp_cli.exe"));
     search_bin(&["audiocpp_cli", "audiocpp_cli.exe"], &e)
+        .map(|p| crate::media::normalize_os_path(&p))
 }
 pub fn find_ffmpeg() -> Option<PathBuf> {
     let e = exe_dir()
@@ -143,7 +147,9 @@ pub fn find_sample_clip() -> Option<PathBuf> {
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     c.push(dev.join("spike/corpus/neville_60s_48k.wav"));
     c.push(dev.join("spike/corpus/neville_10s_48k.wav"));
-    c.into_iter().find(|p| p.is_file())
+    c.into_iter()
+        .find(|p| p.is_file())
+        .map(|p| crate::media::normalize_os_path(&p))
 }
 
 pub async fn download_model<F>(

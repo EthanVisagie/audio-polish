@@ -90,6 +90,8 @@ fn update_settings(
 }
 
 fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
+    let norm = media::normalize_os_path(path);
+    let path = norm.as_path();
     if !path.is_file() {
         return Err(format!("File not found: {}", path.display()));
     }
@@ -237,8 +239,8 @@ async fn render_preview(
         // Always advance preview generation & cancel any older in-flight preview
         let (preview_gen, job_handle) = st.start_preview_job();
 
-        // Fast path: instant cache hit when switching presets or revisiting bracket
-        if let Some(cached) = st.preview_cache.lock().get(&cache_key).cloned() {
+        // Fast path: instant cache hit when switching presets or revisiting bracket (keeps playback seamless)
+        if let Some(cached) = st.preview_cache.lock().get(&cache_key) {
             if st.current_media_gen() == expected_media_gen
                 && st.current_preview_gen() == preview_gen
             {
@@ -256,6 +258,9 @@ async fn render_preview(
             }
             return Ok(cached.result);
         }
+
+        // Cache miss: stop stale playback immediately while the new preview renders
+        st.player.pause();
 
         let models_dir = PathBuf::from(&st.settings.lock().models_dir);
         let model_path = models::find_model_path(preset, &models_dir)
@@ -620,15 +625,28 @@ fn cancel_active_job(state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-fn copy_file_to_clipboard(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err("Output file no longer exists".into());
+fn get_drag_icon_path(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let icon_path = state.temp_dir.join("drag-icon.png");
+    if !icon_path.exists() {
+        const ICON_BYTES: &[u8] = include_bytes!("../icons/32x32.png");
+        std::fs::write(&icon_path, ICON_BYTES).map_err(|e| e.to_string())?;
     }
+    Ok(media::normalize_os_path(&icon_path)
+        .to_string_lossy()
+        .to_string())
+}
+
+#[tauri::command]
+fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    let p = media::normalize_os_path(Path::new(&path));
+    if !p.exists() {
+        return Err(format!("Output file no longer exists: {}", p.display()));
+    }
+    let clean_path = p.to_string_lossy().to_string();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let escaped = path.replace('\'', "''");
+        let escaped = clean_path.replace('\'', "''");
         let ps = format!(
             "Add-Type -AssemblyName System.Windows.Forms; $col = New-Object System.Collections.Specialized.StringCollection; [void]$col.Add('{}'); [System.Windows.Forms.Clipboard]::SetFileDropList($col)",
             escaped
@@ -645,7 +663,7 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = path.replace('"', "\\\"");
+        let escaped = clean_path.replace('"', "\\\"");
         let script = format!("set the clipboard to (POSIX file \"{}\")", escaped);
         let out = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -665,8 +683,8 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
 #[tauri::command]
 async fn export_save_as(source_path: String, dest_path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let src = PathBuf::from(&source_path);
-        let dst = PathBuf::from(&dest_path);
+        let src = media::normalize_os_path(Path::new(&source_path));
+        let dst = media::normalize_os_path(Path::new(&dest_path));
         if !src.exists() {
             return Err("Cleaned file not found".into());
         }
@@ -689,15 +707,16 @@ async fn export_save_as(source_path: String, dest_path: String) -> Result<String
 
 #[tauri::command]
 fn reveal_in_folder(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
+    let p = media::normalize_os_path(Path::new(&path));
     if !p.exists() {
-        return Err("File not found".into());
+        return Err(format!("File not found: {}", p.display()));
     }
+    let clean_path = p.to_string_lossy().to_string();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", path.replace('"', "")))
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", clean_path.replace('"', "")))
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -705,7 +724,7 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .args(["-R", &path])
+            .args(["-R", &clean_path])
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -756,7 +775,13 @@ pub fn run() {
         .manage(app_state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_drag::init())
         .setup(move |app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             let handle = app.handle().clone();
             let player = Arc::clone(&player_for_ticker);
             std::thread::spawn(move || {
@@ -797,6 +822,7 @@ pub fn run() {
             playback_control,
             clean_audio,
             cancel_active_job,
+            get_drag_icon_path,
             copy_file_to_clipboard,
             export_save_as,
             reveal_in_folder,

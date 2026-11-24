@@ -1,9 +1,11 @@
 import { useEffect, useRef } from "react";
-import type { ListenMode, MediaInfo, PreviewResult } from "../types";
+import type { ListenMode, MediaInfo, Preset, PreviewResult } from "../types";
 
 interface Props {
   media: MediaInfo;
+  preset: Preset;
   preview: PreviewResult | null;
+  previewLoading: boolean;
   listenMode: ListenMode;
   bracketStart: number;
   loopSec: number;
@@ -63,8 +65,10 @@ export default function WaveformCanvas(props: Props) {
       ctx.lineWidth = 1;
       ctx.strokeRect(bx + 0.5, 0.5, Math.max(0, bw - 1), h - 1);
 
-      const useClean = pv && p.listenMode !== "original";
-      const cleanArr = pv ? (p.listenMode === "noise" ? pv.waveform_noise : pv.waveform_clean) : [];
+      const hasFreshPreview = Boolean(pv && pv.preset === p.preset && !p.previewLoading);
+      const useClean = hasFreshPreview && p.listenMode !== "original";
+      const showBracketLoader = !p.cleaning && (p.previewLoading || (p.listenMode !== "original" && !hasFreshPreview));
+      const cleanArr = hasFreshPreview && pv ? (p.listenMode === "noise" ? pv.waveform_noise : pv.waveform_clean) : [];
 
       for (let i = 0; i < n; i++) {
         const frac = i / n;
@@ -74,11 +78,8 @@ export default function WaveformCanvas(props: Props) {
         const x = i * (barW + gap);
         const inBracket = tm >= bStart && tm < bEnd;
 
-        if (useClean && inBracket && pv && cleanArr.length) {
-          const ci = Math.min(
-            cleanArr.length - 1,
-            Math.floor(((tm - pv.start_sec) / Math.max(0.001, pv.duration_sec)) * cleanArr.length),
-          );
+        if (useClean && inBracket && cleanArr.length) {
+          const ci = Math.min(cleanArr.length - 1, Math.floor(frac * cleanArr.length));
           const cv = Math.abs(cleanArr[Math.max(0, ci)] ?? 0);
           // ghost
           ctx.fillStyle = "rgba(255,255,255,0.14)";
@@ -88,10 +89,44 @@ export default function WaveformCanvas(props: Props) {
           const ch = Math.max(2, cv * h * 0.8);
           ctx.fillRect(x, mid - ch / 2, barW, ch);
         } else {
-          ctx.fillStyle = inBracket ? "rgba(255,255,255,0.42)" : "rgba(255,255,255,0.2)";
+          ctx.fillStyle = inBracket
+            ? showBracketLoader
+              ? "rgba(255,255,255,0.22)"
+              : "rgba(255,255,255,0.42)"
+            : "rgba(255,255,255,0.2)";
           const oh = Math.max(2, ov * h * 0.8);
           ctx.fillRect(x, mid - oh / 2, barW, oh);
         }
+      }
+
+      // minimalist circular loading indicator centered inside selected bracket whenever preview is computing
+      if (showBracketLoader && w > 0 && h > 0) {
+        const cx = Math.max(18, Math.min(w - 18, bx + bw / 2));
+        const cy = mid;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(0, 0, 0, 0.72)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        const r = 7.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+        ctx.lineWidth = 1.75;
+        ctx.stroke();
+
+        const startAngle = reduced ? -Math.PI / 2 : (t / 135) % (Math.PI * 2);
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, startAngle, startAngle + Math.PI * 1.35);
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.75;
+        ctx.lineCap = "round";
+        ctx.stroke();
+        ctx.restore();
       }
 
       // cleaning scanline + progress

@@ -125,6 +125,18 @@ button:focus-visible,
 .pill.white:hover {
   opacity: 0.88;
 }
+.pill:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+.spin {
+  animation: spin 0.85s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .pill.outline {
   border: 1px solid var(--line-strong);
   color: #fff;

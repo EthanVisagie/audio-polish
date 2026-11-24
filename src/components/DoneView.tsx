@@ -1,22 +1,62 @@
-import { useState } from "react";
-import { Check, Copy, FolderOpen } from "lucide-react";
+import { useRef, useState } from "react";
+import { Check, Copy, GripVertical, Loader2 } from "lucide-react";
 import type { CleanResult } from "../types";
 
 interface Props {
   result: CleanResult;
   copied: boolean;
+  exporting: boolean;
+  exported: boolean;
   onCopy: () => void;
   onExport: () => void;
+  onStartDrag: () => void;
   onReveal: () => void;
   onBack: () => void;
   onAnother: () => void;
 }
 
-export default function DoneView({ result, copied, onCopy, onExport, onReveal, onBack, onAnother }: Props) {
+export default function DoneView({
+  result,
+  copied,
+  exporting,
+  exported,
+  onCopy,
+  onExport,
+  onStartDrag,
+  onReveal,
+  onBack,
+  onAnother,
+}: Props) {
   const [note, setNote] = useState<string | null>(null);
+  const draggedRef = useRef(false);
   const flash = (s: string) => {
     setNote(s);
-    setTimeout(() => setNote(null), 1600);
+    window.setTimeout(() => setNote(null), 1600);
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    draggedRef.current = false;
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 5) {
+        draggedRef.current = true;
+        cleanup();
+        onStartDrag();
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   return (
@@ -29,7 +69,12 @@ export default function DoneView({ result, copied, onCopy, onExport, onReveal, o
         className="file-card"
         role="button"
         tabIndex={0}
+        onMouseDown={handleMouseDown}
         onClick={() => {
+          if (draggedRef.current) {
+            draggedRef.current = false;
+            return;
+          }
           onReveal();
           flash("Revealed in folder");
         }}
@@ -46,9 +91,9 @@ export default function DoneView({ result, copied, onCopy, onExport, onReveal, o
           <div className="file-name mono" title={result.file_name}>
             {result.file_name}
           </div>
-          <div className="file-sub">{note ?? "Click to reveal in folder · or Copy & Paste into your editor"}</div>
+          <div className="file-sub">{note ?? "Drag into your editor or folder · Click to reveal"}</div>
         </div>
-        <FolderOpen size={15} className="grip" />
+        <GripVertical size={16} className="grip" />
       </div>
 
       <div className="done-actions">
@@ -56,8 +101,20 @@ export default function DoneView({ result, copied, onCopy, onExport, onReveal, o
           {copied ? <Check size={14} /> : <Copy size={14} />}
           {copied ? "Copied" : "Copy File"}
         </button>
-        <button className="pill white" onClick={onExport}>
-          Export / Save As…
+        <button className="pill white" onClick={onExport} disabled={exporting}>
+          {exporting ? (
+            <>
+              <Loader2 size={14} className="spin" />
+              Saving…
+            </>
+          ) : exported ? (
+            <>
+              <Check size={14} />
+              Saved
+            </>
+          ) : (
+            "Export / Save As…"
+          )}
         </button>
       </div>
 

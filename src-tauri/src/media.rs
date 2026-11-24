@@ -20,6 +20,36 @@ pub struct ProbedMedia {
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "mxf", "webm", "wav", "flac", "aiff", "mp3", "m4a",
 ];
+
+/// Normalize a path into a clean OS-native absolute path (resolving `..`, normalizing separators,
+/// and stripping Windows `\\?\` verbatim prefixes so Explorer, Win32 Clipboard, and OLE Drag work reliably).
+pub fn normalize_os_path(path: &Path) -> PathBuf {
+    let resolved = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if parent.exists() {
+            fs::canonicalize(parent)
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        });
+        PathBuf::from(stripped.replace('/', r"\"))
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
 fn command_hidden(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -141,6 +171,8 @@ pub fn resolve_output_path(
     settings: &ExportSettings,
     is_video: bool,
 ) -> Result<PathBuf, String> {
+    let source = normalize_os_path(source);
+    let source = source.as_path();
     let output_ext = if settings.wav_only || !is_video {
         "wav".to_string()
     } else {
@@ -154,6 +186,7 @@ pub fn resolve_output_path(
             .join("Audio Polish");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     }
+    let dir = normalize_os_path(&dir);
     let stem = source
         .file_stem()
         .and_then(|x| x.to_str())
@@ -162,17 +195,17 @@ pub fn resolve_output_path(
         OutputLocationMode::CleanedSubfolder => {
             let d = dir.join("Cleaned");
             fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-            Ok(d.join(format!("{stem}.{output_ext}")))
+            Ok(normalize_os_path(&d.join(format!("{stem}.{output_ext}"))))
         }
         OutputLocationMode::NextToSource => {
             let base = dir.join(format!("{stem}_cleaned.{output_ext}"));
             if !base.exists() {
-                return Ok(base);
+                return Ok(normalize_os_path(&base));
             }
             for n in 2..10000 {
                 let p = dir.join(format!("{stem}_cleaned_{n}.{output_ext}"));
                 if !p.exists() {
-                    return Ok(p);
+                    return Ok(normalize_os_path(&p));
                 }
             }
             Err("Could not find an available output filename".into())
@@ -285,7 +318,7 @@ pub fn export_final_media(
         return Err(e);
     }
     replace_file_atomic(&tmp, out_path)?;
-    Ok(out_path.to_path_buf())
+    Ok(normalize_os_path(out_path))
 }
 #[cfg(test)]
 mod tests {
@@ -328,5 +361,24 @@ mod tests {
     #[test]
     fn raw() {
         assert!(probe_media(Path::new("x.braw")).is_err());
+    }
+    #[test]
+    fn normalize_resolves_parent_and_separators() {
+        let d = std::env::temp_dir().join(format!("ap-norm-{}", Uuid::new_v4()));
+        let sub = d.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let target = d.join("clip.wav");
+        fs::write(&target, b"ok").unwrap();
+        let messy = sub.join("..").join("clip.wav");
+        let clean = normalize_os_path(&messy);
+        let s = clean.to_string_lossy();
+        assert!(!s.contains(".."), "path should resolve ..: {s}");
+        #[cfg(windows)]
+        {
+            assert!(!s.starts_with(r"\\?\"), "path should not have verbatim prefix: {s}");
+            assert!(!s.contains('/'), "path should use backslashes on Windows: {s}");
+        }
+        assert!(clean.exists());
+        let _ = fs::remove_dir_all(d);
     }
 }

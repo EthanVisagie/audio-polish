@@ -25,6 +25,85 @@ pub struct CachedPreview {
     pub sample_rate: u32,
 }
 
+impl CachedPreview {
+    pub fn approx_bytes(&self) -> usize {
+        (self.orig_samples.len() + self.clean_samples.len() + self.noise_samples.len())
+            * std::mem::size_of::<f32>()
+    }
+}
+
+/// Bounded LRU preview cache so A/B/C switching across Isolate / Clean & Enhance / Full Rescue
+/// on the same bracket is instant without unbounded RAM growth.
+pub struct PreviewCache {
+    entries: HashMap<PreviewCacheKey, CachedPreview>,
+    order: VecDeque<PreviewCacheKey>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl PreviewCache {
+    pub const DEFAULT_MAX_ENTRIES: usize = 12;
+    pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MB cap
+
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    pub fn get(&mut self, key: &PreviewCacheKey) -> Option<CachedPreview> {
+        let val = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(val)
+    }
+
+    pub fn insert(&mut self, key: PreviewCacheKey, val: CachedPreview) {
+        let new_bytes = val.approx_bytes();
+        if let Some(old) = self.entries.insert(key.clone(), val) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_bytes += new_bytes;
+        self.order.push_back(key);
+
+        while (self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes)
+            && self.entries.len() > 1
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedMediaSession {
     pub generation: u64,
@@ -38,7 +117,7 @@ pub struct AppState {
     pub temp_dir: PathBuf,
     pub settings: Mutex<ExportSettings>,
     pub current_media: Mutex<Option<LoadedMediaSession>>,
-    pub preview_cache: Mutex<HashMap<PreviewCacheKey, CachedPreview>>,
+    pub preview_cache: Mutex<PreviewCache>,
     pub last_cleaned_output: Mutex<Option<PathBuf>>,
     /// Monotonic session & preview generation counters preventing stale background jobs from overwriting newer state.
     pub media_gen: AtomicU64,
@@ -63,7 +142,10 @@ impl AppState {
             temp_dir,
             settings: Mutex::new(settings),
             current_media: Mutex::new(None),
-            preview_cache: Mutex::new(HashMap::new()),
+            preview_cache: Mutex::new(PreviewCache::new(
+                PreviewCache::DEFAULT_MAX_ENTRIES,
+                PreviewCache::DEFAULT_MAX_BYTES,
+            )),
             last_cleaned_output: Mutex::new(None),
             media_gen: AtomicU64::new(0),
             preview_gen: AtomicU64::new(0),
@@ -163,5 +245,79 @@ impl AppState {
 impl Drop for AppState {
     fn drop(&mut self) {
         self.cleanup_temp();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_key(start_tenths: i64, preset: Preset) -> PreviewCacheKey {
+        PreviewCacheKey {
+            media_path: "clip.wav".into(),
+            preset,
+            start_tenths,
+            dur_tenths: 100,
+        }
+    }
+
+    fn dummy_val(preset: Preset, samples: usize) -> CachedPreview {
+        CachedPreview {
+            result: PreviewResult {
+                preset,
+                start_sec: 0.0,
+                duration_sec: 10.0,
+                waveform_clean: vec![0.1; 4],
+                waveform_noise: vec![0.0; 4],
+                lag_samples: 0,
+                gain_match_db: 0.0,
+                backend_used: "CPU".into(),
+                used_cpu_fallback: false,
+            },
+            orig_samples: vec![0.0; samples],
+            clean_samples: vec![0.0; samples],
+            noise_samples: vec![0.0; samples],
+            sample_rate: 48_000,
+        }
+    }
+
+    #[test]
+    fn preview_cache_enforces_lru_and_entry_limit() {
+        let mut cache = PreviewCache::new(2, 1024 * 1024);
+        let k1 = dummy_key(0, Preset::Isolate);
+        let k2 = dummy_key(0, Preset::Enhance);
+        let k3 = dummy_key(0, Preset::Rescue);
+
+        cache.insert(k1.clone(), dummy_val(Preset::Isolate, 10));
+        cache.insert(k2.clone(), dummy_val(Preset::Enhance, 10));
+        // Touch k1 so k2 becomes least-recently used
+        assert!(cache.get(&k1).is_some());
+
+        cache.insert(k3.clone(), dummy_val(Preset::Rescue, 10));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+        assert!(cache.get(&k2).is_none());
+    }
+
+    #[test]
+    fn preview_cache_enforces_byte_budget() {
+        // Each sample across 3 buffers = 12 bytes; 100 samples = 1200 bytes
+        let mut cache = PreviewCache::new(10, 2500);
+        let k1 = dummy_key(0, Preset::Isolate);
+        let k2 = dummy_key(0, Preset::Enhance);
+        let k3 = dummy_key(0, Preset::Rescue);
+
+        cache.insert(k1.clone(), dummy_val(Preset::Isolate, 100));
+        cache.insert(k2.clone(), dummy_val(Preset::Enhance, 100));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 2400);
+
+        cache.insert(k3.clone(), dummy_val(Preset::Rescue, 100));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.total_bytes() <= 2500);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_some());
+        assert!(cache.get(&k3).is_some());
     }
 }

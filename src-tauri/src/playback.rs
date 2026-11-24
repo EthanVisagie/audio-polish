@@ -122,7 +122,7 @@ impl AudioPlayer {
             mode: ListenMode::Cleaned,
             prev_mode: ListenMode::Cleaned,
             xfade_pos: CROSSFADE_SAMPLES,
-            room_tone: RoomTone::Natural,
+            room_tone: RoomTone::Full,
         }));
         let stream_ok = Arc::new(AtomicBool::new(false));
 

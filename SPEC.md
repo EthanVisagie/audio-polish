@@ -40,7 +40,7 @@
    * **Tactile 10-Second Preview Bracket:** Automatically jumps to the **first active speech region** on drop (skipping `00:00` pre-roll silence/slates) and loops by default so editors can critically audition breaths, sibilance, and room tails.
 3. **3 Outcome-Based Presets + Simple 3-Step Room Tone Control:**
    * Clear, jargon-free preset cards (no model names, bitrates, or ML parameters on the main screen).
-   * On phase-coherent presets (**Isolate**, and **Clean & Enhance** pending Day-1 phase verification), show a simple 3-pill toggle: **Natural** *(default, keeps ~8–10% natural room tone to prevent "vacuum silence" between words)* · **Balanced** · **Full**. Omitted on **Full Rescue** (Sidon).
+   * On phase-coherent presets (**Isolate**, and **Clean & Enhance**), show a simple 3-pill toggle: **Natural** *(keeps ~8–10% natural room tone to prevent "vacuum silence" between words)* · **Balanced** · **Full** *(default)*. Omitted on **Full Rescue** (Sidon).
 4. **Instant Speech-Gated Loudness-Matched A/B Toggle:**
    * Powered by **native Rust streaming audio playback (`cpal`)** with two sample-locked disk streams and a short crossfade (~10 ms) on `Original ↔ Cleaned` switches—zero RAM bloat even on 2-hour stereo recordings (avoids loading multi-gigabyte Web Audio `AudioBuffer`s in the webview).
    * **Zero-Cost Speech-Gated LUFS Matching:** Use the cleaned output's energy envelope as the speech mask for both Original and Cleaned when computing preview gain offset—accurate speech-level matching with no extra VAD model required. Display a subtle *"Level-matched for A/B"* note so users aren't surprised if raw export level differs when Auto-Level is off.

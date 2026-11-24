@@ -25,17 +25,20 @@ export default function App() {
   const [view, setView] = useState<View>("drop");
   const [media, setMedia] = useState<MediaInfo | null>(null);
   const [preset, setPreset] = useState<Preset>("enhance");
-  const [roomTone, setRoomTone] = useState<RoomTone>("natural");
+  const [roomTone, setRoomTone] = useState<RoomTone>("full");
   const [listenMode, setListenMode] = useState<ListenMode>("cleaned");
   const [loopSec, setLoopSec] = useState(10);
   const [bracketStart, setBracketStart] = useState(0);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [position, setPosition] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<CleanResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exported, setExported] = useState(false);
   const [settings, setSettings] = useState<ExportSettings | null>(null);
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
@@ -44,8 +47,15 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimer = useRef<number | undefined>(undefined);
+  const exportTimer = useRef<number | undefined>(undefined);
   const previewSeq = useRef(0);
   const cancelled = useRef(false);
+  const playingRef = useRef(false);
+  playingRef.current = playing;
+  const wasPlayingRef = useRef(false);
+  const cachedKeysRef = useRef<Set<string>>(new Set());
+  const prevPresetRef = useRef<Preset>(preset);
+  const dragIconRef = useRef<string | null>(null);
 
   const showError = useCallback((e: unknown) => {
     const msg = e instanceof Error ? e.message : String(e);
@@ -59,6 +69,7 @@ export default function App() {
     api.getSettings().then(setSettings).catch(() => {});
     api.getModelsStatus().then(setModels).catch(() => {});
     api.getHardwareStatus().then(setHardware).catch(() => {});
+    api.getDragIconPath().then((p) => { dragIconRef.current = p; }).catch(() => {});
     const unsubs: Promise<() => void>[] = [
       api.onCleanProgress((e) => setProgress(pctOf(e.progress))),
       api.onModelDownloadProgress((e) =>
@@ -79,10 +90,13 @@ export default function App() {
       try {
         const info = path ? await api.loadMedia(path) : await api.loadSampleClip();
         const start = Math.max(0, Math.min(info.first_speech_sec || 0, Math.max(0, info.duration_sec - loopSecRef.current)));
+        cachedKeysRef.current.clear();
+        wasPlayingRef.current = false;
         setMedia(info);
         setBracketStart(start);
         setPosition(start);
         setPreview(null);
+        setPreviewLoading(true);
         setResult(null);
         setPlaying(false);
         setView("workspace");
@@ -120,23 +134,74 @@ export default function App() {
     };
   }, [showError]);
 
-  // debounced preview render
+  // preview render (instant on cached A/B/C preset switches; pause + loading indicator on misses)
   useEffect(() => {
     if (!media || view !== "workspace") return;
     const seq = ++previewSeq.current;
+    const clampedStart = Math.max(0, Math.min(bracketStart, Math.max(0, media.duration_sec - 0.5)));
+    const clampedDur = Math.min(
+      Math.max(1, Math.min(60, Math.min(loopSec, media.duration_sec))),
+      Math.max(1, media.duration_sec - clampedStart),
+    );
+    const cacheKey = `${media.path}|${preset}|${Math.round(clampedStart * 10)}|${Math.round(clampedDur * 10)}`;
+    const likelyCached = cachedKeysRef.current.has(cacheKey);
+    const presetChanged = prevPresetRef.current !== preset;
+    prevPresetRef.current = preset;
+
+    let spinnerTimer: number | undefined;
+    if (likelyCached) {
+      // Cache hit swaps live in ~2ms; only show spinner if Rust evicted it and actually re-renders
+      spinnerTimer = window.setTimeout(() => {
+        if (seq === previewSeq.current) {
+          setPreview(null);
+          setPreviewLoading(true);
+        }
+      }, 90);
+    } else {
+      if (playingRef.current) {
+        wasPlayingRef.current = true;
+        setPlaying(false);
+        void api.playbackControl("pause", null).catch(() => {});
+      }
+      setPreview(null);
+      setPreviewLoading(true);
+    }
+
+    const delayMs = likelyCached || presetChanged ? 0 : 180;
     const t = window.setTimeout(async () => {
       try {
+        const shouldResume = playingRef.current || wasPlayingRef.current;
         const r = await api.renderPreview(preset, bracketStart, Math.min(loopSec, media.duration_sec));
         if (seq !== previewSeq.current) return;
+        window.clearTimeout(spinnerTimer);
+        cachedKeysRef.current.add(cacheKey);
         setPreview(r);
-        await api.playbackControl("set_loop", loopSec).catch(() => {});
+        setPreviewLoading(false);
+        await api.playbackControl("set_loop", true).catch(() => {});
         await api.playbackControl("set_room_tone", roomTone).catch(() => {});
-        await api.playbackControl("set_mode", listenMode).catch(() => {});
+        const s = await api.playbackControl("set_mode", listenMode).catch(() => null);
+        if (seq !== previewSeq.current) return;
+        if (wasPlayingRef.current || (shouldResume && s && !s.playing)) {
+          wasPlayingRef.current = false;
+          const ps = await api.playbackControl("play", null).catch(() => null);
+          if (ps && seq === previewSeq.current) {
+            setPlaying(ps.playing);
+            setPosition(ps.position_sec);
+          }
+        }
       } catch (e) {
-        if (seq === previewSeq.current) showError(e);
+        if (seq !== previewSeq.current) return;
+        window.clearTimeout(spinnerTimer);
+        setPreviewLoading(false);
+        wasPlayingRef.current = false;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg !== "Cancelled") showError(e);
       }
-    }, 300);
-    return () => window.clearTimeout(t);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(spinnerTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [media, preset, bracketStart, loopSec, view]);
 
@@ -171,7 +236,7 @@ export default function App() {
   const changeLoop = (s: number) => {
     setLoopSec(s);
     if (media) setBracketStart((b) => Math.max(0, Math.min(b, media.duration_sec - s)));
-    void pc("set_loop", s);
+    void pc("set_loop", true);
   };
   const pick = (t: number) => {
     if (!media) return;
@@ -188,7 +253,14 @@ export default function App() {
     setPosition(start);
     void pc("seek", start);
   };
-  const togglePlay = () => void pc(playing ? "pause" : "play");
+  const togglePlay = () => {
+    if (previewLoading) {
+      wasPlayingRef.current = !wasPlayingRef.current;
+      return;
+    }
+    wasPlayingRef.current = false;
+    void pc(playing ? "pause" : "play");
+  };
 
   const download = async (p: Preset) => {
     setModels((ms) => ms.map((m) => (m.preset === p ? { ...m, downloading: true, progress: 0 } : m)));
@@ -239,10 +311,33 @@ export default function App() {
     }
   };
   const exportAs = async () => {
-    if (!result) return;
+    if (!result || exporting) return;
     try {
       const dest = await api.pickSavePath(result.file_name, result.extension.replace(".", ""));
-      if (dest) await api.exportSaveAs(result.output_path, dest);
+      if (!dest) return;
+      setExporting(true);
+      setExported(false);
+      const t0 = performance.now();
+      await api.exportSaveAs(result.output_path, dest);
+      const elapsed = performance.now() - t0;
+      if (elapsed < 220) {
+        await new Promise((r) => window.setTimeout(r, 220 - elapsed));
+      }
+      setExporting(false);
+      setExported(true);
+      window.clearTimeout(exportTimer.current);
+      exportTimer.current = window.setTimeout(() => setExported(false), 2000);
+    } catch (e) {
+      setExporting(false);
+      showError(e);
+    }
+  };
+  const startDragFile = async () => {
+    if (!result) return;
+    try {
+      const icon = dragIconRef.current ?? (await api.getDragIconPath());
+      dragIconRef.current = icon;
+      await api.startNativeDrag(result.output_path, icon);
     } catch (e) {
       showError(e);
     }
@@ -340,6 +435,7 @@ export default function App() {
             loopSec={loopSec}
             bracketStart={bracketStart}
             preview={preview}
+            previewLoading={previewLoading}
             position={position}
             playing={playing}
             cleaning={cleaning}
@@ -360,8 +456,11 @@ export default function App() {
           <DoneView
             result={result}
             copied={copied}
+            exporting={exporting}
+            exported={exported}
             onCopy={copyFile}
             onExport={exportAs}
+            onStartDrag={startDragFile}
             onReveal={() => api.revealInFolder(result.output_path).catch(showError)}
             onBack={() => setView("workspace")}
             onAnother={another}

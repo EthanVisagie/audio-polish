@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import type {
   CleanProgressEvent,
   CleanResult,
@@ -49,6 +50,12 @@ export const exportSaveAs = (sourcePath: string, destPath: string) =>
   call<string>("export_save_as", { sourcePath, destPath });
 export const revealInFolder = (path: string) => call<void>("reveal_in_folder", { path });
 export const copyDiagnostics = () => call<string>("copy_diagnostics");
+export const getDragIconPath = () => call<string>("get_drag_icon_path");
+
+export async function startNativeDrag(filePath: string, iconPath: string): Promise<void> {
+  if (!isTauri()) throw new Error("Backend unavailable (not running inside Tauri)");
+  await startDrag({ item: [filePath], icon: iconPath, mode: "copy" });
+}
 
 const noop = () => {};
 
