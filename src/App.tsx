@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import TopBar from "./components/TopBar";
 import DropView from "./components/DropView";
-import WorkspaceView, { LOOPS } from "./components/WorkspaceView";
+import WorkspaceView, { LOOPS, PRESETS } from "./components/WorkspaceView";
 import DoneView from "./components/DoneView";
 import SettingsPopover from "./components/SettingsPopover";
+import ShortcutSheet from "./components/ShortcutSheet";
 import * as api from "./lib/tauri";
+import { loadPref, savePref } from "./lib/platform";
 import type {
   CleanResult,
   ExportSettings,
@@ -20,14 +22,26 @@ import type {
 type View = "drop" | "workspace" | "done";
 
 const pctOf = (p: number) => (p <= 1 ? p * 100 : p);
+const isPreset = (v: unknown): v is Preset => v === "isolate" || v === "enhance" || v === "rescue";
+const isRoomTone = (v: unknown): v is RoomTone => v === "natural" || v === "balanced" || v === "full";
+const isLoopSec = (v: unknown): v is number => typeof v === "number" && LOOPS.some((l) => l.s === v);
+
+function previewCacheKey(mediaPath: string, durationSec: number, preset: Preset, start: number, loop: number) {
+  const clampedStart = Math.max(0, Math.min(start, Math.max(0, durationSec - 0.5)));
+  const clampedDur = Math.min(
+    Math.max(1, Math.min(60, Math.min(loop, durationSec))),
+    Math.max(1, durationSec - clampedStart),
+  );
+  return `${mediaPath}|${preset}|${Math.round(clampedStart * 10)}|${Math.round(clampedDur * 10)}`;
+}
 
 export default function App() {
   const [view, setView] = useState<View>("drop");
   const [media, setMedia] = useState<MediaInfo | null>(null);
-  const [preset, setPreset] = useState<Preset>("enhance");
-  const [roomTone, setRoomTone] = useState<RoomTone>("full");
+  const [preset, setPreset] = useState<Preset>(() => loadPref("preset", isPreset, "enhance"));
+  const [roomTone, setRoomTone] = useState<RoomTone>(() => loadPref("roomTone", isRoomTone, "full"));
   const [listenMode, setListenMode] = useState<ListenMode>("cleaned");
-  const [loopSec, setLoopSec] = useState(10);
+  const [loopSec, setLoopSec] = useState<number>(() => loadPref("loopSec", isLoopSec, 10));
   const [bracketStart, setBracketStart] = useState(0);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -36,6 +50,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [etaSec, setEtaSec] = useState<number | null>(null);
   const [result, setResult] = useState<CleanResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -44,8 +59,10 @@ export default function App() {
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [dragHover, setDragHover] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [cacheVer, setCacheVer] = useState(0);
 
   const toastTimer = useRef<number | undefined>(undefined);
   const exportTimer = useRef<number | undefined>(undefined);
@@ -70,6 +87,7 @@ export default function App() {
   const cachedKeysRef = useRef<Set<string>>(new Set());
   const prevPresetRef = useRef<Preset>(preset);
   const dragIconRef = useRef<string | null>(null);
+  const peekRef = useRef<{ key: string; prev: ListenMode; at: number } | null>(null);
 
   const showError = useCallback((e: unknown) => {
     const msg = e instanceof Error ? e.message : String(e);
@@ -83,9 +101,17 @@ export default function App() {
     api.getSettings().then(setSettings).catch(() => {});
     api.getModelsStatus().then(setModels).catch(() => {});
     api.getHardwareStatus().then(setHardware).catch(() => {});
-    api.getDragIconPath().then((p) => { dragIconRef.current = p; }).catch(() => {});
+    api
+      .getDragIconPath()
+      .then((p) => {
+        dragIconRef.current = p;
+      })
+      .catch(() => {});
     const unsubs: Promise<() => void>[] = [
-      api.onCleanProgress((e) => setProgress(pctOf(e.progress))),
+      api.onCleanProgress((e) => {
+        setProgress(pctOf(e.progress));
+        setEtaSec(e.eta_sec ?? null);
+      }),
       api.onPreviewProgress((e) => {
         if (e.preset === presetRef.current && Math.abs(e.start_sec - bracketStartRef.current) < 0.25) {
           setPreviewProgress(Math.max(0, Math.min(1, e.progress)));
@@ -110,6 +136,7 @@ export default function App() {
         const info = path ? await api.loadMedia(path) : await api.loadSampleClip();
         const start = Math.max(0, Math.min(info.first_speech_sec || 0, Math.max(0, info.duration_sec - loopSecRef.current)));
         cachedKeysRef.current.clear();
+        setCacheVer((v) => v + 1);
         wasPlayingRef.current = false;
         setMedia(info);
         setBracketStart(start);
@@ -169,12 +196,7 @@ export default function App() {
   useEffect(() => {
     if (!media || view !== "workspace") return;
     const seq = ++previewSeq.current;
-    const clampedStart = Math.max(0, Math.min(bracketStart, Math.max(0, media.duration_sec - 0.5)));
-    const clampedDur = Math.min(
-      Math.max(1, Math.min(60, Math.min(loopSec, media.duration_sec))),
-      Math.max(1, media.duration_sec - clampedStart),
-    );
-    const cacheKey = `${media.path}|${preset}|${Math.round(clampedStart * 10)}|${Math.round(clampedDur * 10)}`;
+    const cacheKey = previewCacheKey(media.path, media.duration_sec, preset, bracketStart, loopSec);
     const likelyCached = cachedKeysRef.current.has(cacheKey);
     const presetChanged = prevPresetRef.current !== preset;
     prevPresetRef.current = preset;
@@ -207,7 +229,10 @@ export default function App() {
         const r = await api.renderPreview(preset, bracketStart, Math.min(loopSec, media.duration_sec));
         if (seq !== previewSeq.current) return;
         window.clearTimeout(spinnerTimer);
-        cachedKeysRef.current.add(cacheKey);
+        if (!cachedKeysRef.current.has(cacheKey)) {
+          cachedKeysRef.current.add(cacheKey);
+          setCacheVer((v) => v + 1);
+        }
         setPreview(r);
         setPreviewProgress(0);
         setPreviewLoading(false);
@@ -243,6 +268,14 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [media, preset, bracketStart, loopSec, view]);
 
+  const cachedPresets = useMemo<Preset[]>(() => {
+    void cacheVer;
+    if (!media) return [];
+    return PRESETS.filter((pr) =>
+      cachedKeysRef.current.has(previewCacheKey(media.path, media.duration_sec, pr.id, bracketStart, loopSec)),
+    ).map((pr) => pr.id);
+  }, [media, bracketStart, loopSec, cacheVer]);
+
   const pc = useCallback(
     (action: api.PlaybackAction, value: number | string | boolean | null = null) =>
       api.playbackControl(action, value).then(
@@ -261,7 +294,8 @@ export default function App() {
 
   const onPreset = (p: Preset) => {
     setPreset(p);
-    if (p !== "isolate" && listenMode === "noise") changeListen("cleaned");
+    savePref("preset", p);
+    if (p !== "isolate" && listenModeRef.current === "noise") changeListen("cleaned");
   };
   const changeListen = (m: ListenMode) => {
     setListenMode(m);
@@ -269,19 +303,36 @@ export default function App() {
   };
   const changeTone = (r: RoomTone) => {
     setRoomTone(r);
+    savePref("roomTone", r);
     void pc("set_room_tone", r);
   };
   const changeLoop = (s: number) => {
     setLoopSec(s);
-    if (media) setBracketStart((b) => Math.max(0, Math.min(b, media.duration_sec - s)));
+    savePref("loopSec", s);
+    if (media) setBracketStart((b) => Math.max(0, Math.min(b, Math.max(0, media.duration_sec - s))));
     void pc("set_loop", true);
   };
-  const pick = (t: number) => {
+  const seek = (t: number) => {
+    if (!media) return;
+    setPosition(t);
+    void pc("seek", t);
+  };
+  const reposition = (t: number) => {
     if (!media) return;
     const start = Math.max(0, Math.min(t - loopSec / 2, Math.max(0, media.duration_sec - loopSec)));
     setBracketStart(start);
     setPosition(t);
     void pc("seek", t);
+  };
+  const moveBracket = (rawStart: number) => {
+    if (!media) return;
+    const start = Math.max(0, Math.min(rawStart, Math.max(0, media.duration_sec - loopSec)));
+    setBracketStart(start);
+    const end = Math.min(media.duration_sec, start + loopSec);
+    if (position < start || position >= end) {
+      setPosition(start);
+      void pc("seek", start);
+    }
   };
   const nudge = (dir: number) => {
     if (!media) return;
@@ -321,6 +372,7 @@ export default function App() {
     cancelled.current = false;
     setCleaning(true);
     setProgress(0);
+    setEtaSec(null);
     void pc("pause");
     try {
       const r = await api.cleanAudio(preset, roomTone, settings);
@@ -331,6 +383,7 @@ export default function App() {
     } finally {
       setCleaning(false);
       setProgress(0);
+      setEtaSec(null);
     }
   };
   const cancel = () => {
@@ -409,6 +462,7 @@ export default function App() {
     }
   };
   const openFile = async () => {
+    if (cleaning) return;
     try {
       const p = await api.pickMediaFile();
       if (p) await loadPath(p);
@@ -424,19 +478,58 @@ export default function App() {
     setView("drop");
   };
 
-  // keyboard shortcuts
+  // keyboard shortcuts + hold-A/B peek
   const kb = useRef<(e: KeyboardEvent) => void>(() => {});
   kb.current = (e) => {
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
+
+    if (e.key === "Escape") {
+      if (helpOpen) {
+        e.preventDefault();
+        setHelpOpen(false);
+        return;
+      }
+      if (settingsOpen) {
+        e.preventDefault();
+        setSettingsOpen(false);
+        return;
+      }
+      if (view === "done") {
+        e.preventDefault();
+        setView("workspace");
+        return;
+      }
+    }
+
+    if (!mod && e.key === "?") {
+      e.preventDefault();
+      setSettingsOpen(false);
+      setHelpOpen((o) => !o);
+      return;
+    }
+
+    if (helpOpen) return;
+
+    if (mod && key === "o") {
+      e.preventDefault();
+      void openFile();
+      return;
+    }
+
     if (view === "done") {
-      if (mod && e.key.toLowerCase() === "c") {
+      if (mod && key === "c") {
         e.preventDefault();
         void copyFile();
+      } else if (mod && key === "s") {
+        e.preventDefault();
+        void exportAs();
       }
       return;
     }
+
     if (view !== "workspace") return;
     if (mod && e.key === "Enter") {
       e.preventDefault();
@@ -445,23 +538,62 @@ export default function App() {
       return;
     }
     if (mod) return;
+
     if (e.key === " ") {
       e.preventDefault();
       if (t?.tagName === "BUTTON") t.blur();
       togglePlay();
-    } else if (e.key.toLowerCase() === "a") changeListen("original");
-    else if (e.key.toLowerCase() === "b") changeListen("cleaned");
-    else if (e.key === "`") changeListen(listenMode === "original" ? "cleaned" : "original");
-    else if (e.key.toLowerCase() === "l") {
+    } else if (key === "a") {
+      if (!e.repeat && listenMode !== "original") {
+        peekRef.current = { key: "a", prev: listenMode, at: performance.now() };
+      }
+      if (!e.repeat) changeListen("original");
+    } else if (key === "b") {
+      if (!e.repeat && listenMode !== "cleaned") {
+        peekRef.current = { key: "b", prev: listenMode, at: performance.now() };
+      }
+      if (!e.repeat) changeListen("cleaned");
+    } else if (e.key === "`") {
+      changeListen(listenMode === "original" ? "cleaned" : "original");
+    } else if (key === "1" || key === "2" || key === "3") {
+      const idx = Number(key) - 1;
+      if (PRESETS[idx]) onPreset(PRESETS[idx].id);
+    } else if (key === "l") {
       const i = LOOPS.findIndex((l) => l.s === loopSec);
       changeLoop(LOOPS[(i + 1) % LOOPS.length].s);
-    } else if (e.shiftKey && e.key === "ArrowLeft") nudge(-1);
-    else if (e.shiftKey && e.key === "ArrowRight") nudge(1);
+    } else if (e.shiftKey && e.key === "ArrowLeft") {
+      e.preventDefault();
+      nudge(-1);
+    } else if (e.shiftKey && e.key === "ArrowRight") {
+      e.preventDefault();
+      nudge(1);
+    }
   };
+
+  const kbUp = useRef<(e: KeyboardEvent) => void>(() => {});
+  kbUp.current = (e) => {
+    const pk = peekRef.current;
+    if (!pk || e.key.toLowerCase() !== pk.key) return;
+    peekRef.current = null;
+    if (performance.now() - pk.at >= 260) {
+      changeListen(pk.prev);
+    }
+  };
+
   useEffect(() => {
-    const h = (e: KeyboardEvent) => kb.current(e);
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    const down = (e: KeyboardEvent) => kb.current(e);
+    const up = (e: KeyboardEvent) => kbUp.current(e);
+    const blur = () => {
+      peekRef.current = null;
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+    };
   }, []);
 
   return (
@@ -469,7 +601,15 @@ export default function App() {
       <TopBar
         fileName={view !== "drop" && media ? media.file_name : null}
         settingsOpen={settingsOpen}
-        onToggleSettings={() => setSettingsOpen((o) => !o)}
+        onToggleSettings={() => {
+          setHelpOpen(false);
+          setSettingsOpen((o) => !o);
+        }}
+        helpOpen={helpOpen}
+        onToggleHelp={() => {
+          setSettingsOpen(false);
+          setHelpOpen((o) => !o);
+        }}
       />
       <main className="main">
         {view === "drop" && <DropView dragHover={dragHover} onOpen={openFile} onSample={() => loadPath(null)} />}
@@ -488,12 +628,17 @@ export default function App() {
             playing={playing}
             cleaning={cleaning}
             progress={progress}
+            etaSec={etaSec}
+            cachedPresets={cachedPresets}
             models={models}
             onPreset={onPreset}
             onRoomTone={changeTone}
             onListenMode={changeListen}
             onLoop={changeLoop}
-            onPick={pick}
+            onSeek={seek}
+            onReposition={reposition}
+            onMoveBracket={moveBracket}
+            onNudge={nudge}
             onTogglePlay={togglePlay}
             onClean={clean}
             onCancel={cancel}
@@ -514,6 +659,11 @@ export default function App() {
             onAnother={another}
           />
         )}
+        {dragHover && view !== "drop" && !cleaning && (
+          <div className="drop-overlay" aria-hidden="true">
+            <div className="drop-overlay-box">Release to open</div>
+          </div>
+        )}
       </main>
       {settingsOpen && (
         <SettingsPopover
@@ -526,6 +676,7 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
         />
       )}
+      {helpOpen && <ShortcutSheet onClose={() => setHelpOpen(false)} />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

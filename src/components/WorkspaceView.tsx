@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Download, Headphones, Pause, Play, RotateCw } from "lucide-react";
 import WaveformCanvas from "./WaveformCanvas";
+import { MOD } from "../lib/platform";
 import type { ListenMode, MediaInfo, ModelStatus, Preset, PreviewResult, RoomTone } from "../types";
 
 interface Props {
@@ -17,19 +18,24 @@ interface Props {
   playing: boolean;
   cleaning: boolean;
   progress: number;
+  etaSec: number | null;
+  cachedPresets: Preset[];
   models: ModelStatus[];
   onPreset: (p: Preset) => void;
   onRoomTone: (r: RoomTone) => void;
   onListenMode: (m: ListenMode) => void;
   onLoop: (s: number) => void;
-  onPick: (t: number) => void;
+  onSeek: (t: number) => void;
+  onReposition: (t: number) => void;
+  onMoveBracket: (start: number) => void;
+  onNudge: (dir: number) => void;
   onTogglePlay: () => void;
   onClean: () => void;
   onCancel: () => void;
   onDownload: (p: Preset) => void;
 }
 
-const PRESETS: { id: Preset; label: string }[] = [
+export const PRESETS: { id: Preset; label: string }[] = [
   { id: "isolate", label: "Isolate Voice" },
   { id: "enhance", label: "Clean & Enhance" },
   { id: "rescue", label: "Full Rescue" },
@@ -51,6 +57,67 @@ export const fmt = (s: number) => {
   return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
 };
 
+const fmtEta = (s: number) => {
+  const t = Math.max(1, Math.round(s));
+  return t < 60 ? `${t}s` : `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+};
+
+/** Segmented control with a single white thumb that glides (with a hint of spring) between options. */
+function Seg<T extends string>({
+  className,
+  value,
+  options,
+  onChange,
+}: {
+  className?: string;
+  value: T;
+  options: { id: T; label: ReactNode; title?: string }[];
+  onChange: (v: T) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const place = () => {
+    const el = ref.current;
+    if (!el) return;
+    const on = el.querySelector<HTMLElement>(".seg-btn.on");
+    if (!on) {
+      el.style.setProperty("--thumb-o", "0");
+      return;
+    }
+    el.style.setProperty("--thumb-x", `${on.offsetLeft}px`);
+    el.style.setProperty("--thumb-w", `${on.offsetWidth}px`);
+    el.style.setProperty("--thumb-o", "1");
+  };
+  useLayoutEffect(place, [value, options.length]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // enable the glide only after the first placement so the thumb never flies in on mount
+    const raf = requestAnimationFrame(() => el.classList.add("ready"));
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <div className={"seg" + (className ? " " + className : "")} ref={ref}>
+      {options.map((o) => (
+        <button
+          key={o.id}
+          className={"seg-btn" + (value === o.id ? " on" : "")}
+          aria-pressed={value === o.id}
+          title={o.title}
+          onClick={() => onChange(o.id)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export default function WorkspaceView(p: Props) {
   const [loopOpen, setLoopOpen] = useState(false);
   const loopRef = useRef<HTMLDivElement>(null);
@@ -60,26 +127,54 @@ export default function WorkspaceView(p: Props) {
     const h = (e: MouseEvent) => {
       if (loopRef.current && !loopRef.current.contains(e.target as Node)) setLoopOpen(false);
     };
+    const k = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLoopOpen(false);
+    };
     document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
+    document.addEventListener("keydown", k);
+    return () => {
+      document.removeEventListener("mousedown", h);
+      document.removeEventListener("keydown", k);
+    };
   }, [loopOpen]);
 
   const loopLabel = LOOPS.find((l) => l.s === p.loopSec)?.label ?? `${p.loopSec}s`;
   const pct = Math.round(p.progress);
+  const showEta = p.cleaning && pct > 2 && p.etaSec != null && p.etaSec > 0.5 && p.etaSec < 6000;
+
+  const listenOptions: { id: ListenMode; label: ReactNode; title?: string }[] = [
+    { id: "original", label: "Original", title: "Original · A (hold to peek)" },
+    { id: "cleaned", label: "Cleaned", title: "Cleaned · B (hold to peek)" },
+  ];
+  if (p.preset === "isolate") {
+    listenOptions.push({
+      id: "noise",
+      label: (
+        <>
+          <Headphones size={12} />
+          Noise only
+        </>
+      ),
+    });
+  }
 
   return (
     <div className="workspace">
       <div className="left-col">
         <div className="presets">
-          {PRESETS.map((pr) => {
+          {PRESETS.map((pr, idx) => {
             const m = p.models.find((x) => x.preset === pr.id);
             const missing = m && !m.installed;
+            const active = p.preset === pr.id;
+            const cached = !active && !missing && p.cachedPresets.includes(pr.id);
             return (
               <div
                 key={pr.id}
                 role="button"
                 tabIndex={0}
-                className={"preset" + (p.preset === pr.id ? " active" : "")}
+                aria-pressed={active}
+                title={`${pr.label} · ${idx + 1}${cached ? " — preview ready" : ""}`}
+                className={"preset" + (active ? " active" : "") + (cached ? " cached" : "")}
                 onClick={() => p.onPreset(pr.id)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") p.onPreset(pr.id);
@@ -90,6 +185,7 @@ export default function WorkspaceView(p: Props) {
                   <button
                     className="preset-dl"
                     aria-label={`Download ${pr.label} model`}
+                    title={`Download ${pr.label} model`}
                     onClick={(e) => {
                       e.stopPropagation();
                       p.onDownload(pr.id);
@@ -114,21 +210,26 @@ export default function WorkspaceView(p: Props) {
 
         <div className="roomtone" style={{ visibility: p.preset === "rescue" ? "hidden" : "visible" }}>
           <span className="roomtone-label">Room Tone</span>
-          <div className="seg">
-            {TONES.map((t) => (
-              <button
-                key={t.id}
-                className={"seg-btn" + (p.roomTone === t.id ? " on" : "")}
-                onClick={() => p.onRoomTone(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+          <Seg value={p.roomTone} options={TONES} onChange={p.onRoomTone} />
         </div>
 
-        <button className="pill white clean-btn" onClick={p.cleaning ? p.onCancel : p.onClean}>
-          {p.cleaning ? (pct > 0 ? `Cancel · ${pct}%` : "Cancel") : "Clean Audio"}
+        <button
+          className={"pill white clean-btn" + (p.cleaning ? " cleaning" : "")}
+          style={p.cleaning ? ({ "--p": `${Math.max(0, Math.min(100, p.progress))}%` } as React.CSSProperties) : undefined}
+          title={p.cleaning ? `Cancel · ${MOD}↵` : `Clean Audio · ${MOD}↵`}
+          onClick={p.cleaning ? p.onCancel : p.onClean}
+        >
+          <span className="clean-btn-label">
+            {p.cleaning ? (
+              <>
+                Cancel
+                {pct > 0 && <span className="tnum"> · {pct}%</span>}
+                {showEta && <span className="tnum clean-eta"> · {fmtEta(p.etaSec!)}</span>}
+              </>
+            ) : (
+              "Clean Audio"
+            )}
+          </span>
         </button>
       </div>
 
@@ -144,24 +245,40 @@ export default function WorkspaceView(p: Props) {
             bracketStart={p.bracketStart}
             loopSec={p.loopSec}
             position={p.position}
+            playing={p.playing}
             cleaning={p.cleaning}
             progress={p.progress}
-            onPick={p.onPick}
+            onSeek={p.onSeek}
+            onReposition={p.onReposition}
+            onMoveBracket={p.onMoveBracket}
+            onNudge={p.onNudge}
           />
         </div>
         <div className="transport">
           <div className="transport-left">
-            <button className="play-btn" aria-label={p.playing ? "Pause" : "Play"} onClick={p.onTogglePlay}>
-              {p.playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+            <button
+              className="play-btn"
+              aria-label={p.playing ? "Pause" : "Play"}
+              title={(p.playing ? "Pause" : "Play") + " · Space"}
+              onClick={p.onTogglePlay}
+            >
+              <span key={p.playing ? "pause" : "play"} className="icon-pop">
+                {p.playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+              </span>
             </button>
             <span className="timecode mono">
               {fmt(p.position)} / {fmt(p.media.duration_sec)}
             </span>
             <div className="loop-wrap" ref={loopRef}>
-              <button className="loop-pill" onClick={() => setLoopOpen((o) => !o)}>
+              <button
+                className={"loop-pill" + (loopOpen ? " open" : "")}
+                title="Loop length · L"
+                aria-expanded={loopOpen}
+                onClick={() => setLoopOpen((o) => !o)}
+              >
                 <RotateCw size={12} />
                 <span>{loopLabel}</span>
-                <ChevronDown size={12} />
+                <ChevronDown size={12} className="loop-chev" />
               </button>
               {loopOpen && (
                 <div className="loop-menu">
@@ -181,29 +298,7 @@ export default function WorkspaceView(p: Props) {
               )}
             </div>
           </div>
-          <div className="seg listen">
-            <button
-              className={"seg-btn" + (p.listenMode === "original" ? " on" : "")}
-              onClick={() => p.onListenMode("original")}
-            >
-              Original
-            </button>
-            <button
-              className={"seg-btn" + (p.listenMode === "cleaned" ? " on" : "")}
-              onClick={() => p.onListenMode("cleaned")}
-            >
-              Cleaned
-            </button>
-            {p.preset === "isolate" && (
-              <button
-                className={"seg-btn" + (p.listenMode === "noise" ? " on" : "")}
-                onClick={() => p.onListenMode("noise")}
-              >
-                <Headphones size={12} />
-                Noise only
-              </button>
-            )}
-          </div>
+          <Seg className="listen" value={p.listenMode} options={listenOptions} onChange={p.onListenMode} />
         </div>
       </div>
     </div>
