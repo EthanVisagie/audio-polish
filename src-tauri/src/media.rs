@@ -1,10 +1,17 @@
+use crate::engine::ActiveJobHandle;
 use crate::models::{find_ffmpeg, find_ffprobe};
-use crate::types::{ExportSettings, OutputLocationMode};
+use crate::types::{ExportSettings, OutputLocationMode, ScanResult, ScannedFile};
+use regex::Regex;
 use serde_json::Value;
 use std::{
+    cmp::Ordering,
+    collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::{atomic::Ordering as AtomicOrdering, OnceLock},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -18,8 +25,287 @@ pub struct ProbedMedia {
     pub extension: String,
 }
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "mkv", "mxf", "webm", "wav", "flac", "aiff", "mp3", "m4a",
+    "mp4", "mov", "mkv", "mxf", "webm", "wav", "flac", "aiff", "aif", "mp3", "m4a",
 ];
+pub const RAW_EXTENSIONS: &[&str] = &["braw", "r3d"];
+pub const MAX_SCAN_FILES: usize = 500;
+const MAX_SCAN_DEPTH: usize = 8;
+const MAX_VISITED_ENTRIES: usize = 25_000;
+
+pub fn path_dedupe_key(p: &str) -> String {
+    #[cfg(windows)]
+    {
+        p.replace('/', r"\").to_lowercase()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        p.to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        p.to_string()
+    }
+}
+
+pub fn paths_equal(a: &str, b: &str) -> bool {
+    path_dedupe_key(a) == path_dedupe_key(b)
+}
+
+/// Natural sort comparison: digit runs compared numerically, non-digit runs case-insensitively.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ai = 0;
+    let mut bi = 0;
+
+    while ai < ab.len() && bi < bb.len() {
+        let a_digit = ab[ai].is_ascii_digit();
+        let b_digit = bb[bi].is_ascii_digit();
+        if a_digit && b_digit {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
+            }
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            let a_num = &a[a_start..ai];
+            let b_num = &b[b_start..bi];
+            let a_trim = a_num.trim_start_matches('0');
+            let b_trim = b_num.trim_start_matches('0');
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ac = a[ai..].chars().next().unwrap();
+            let bc = b[bi..].chars().next().unwrap();
+            ai += ac.len_utf8();
+            bi += bc.len_utf8();
+            let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+
+    (ab.len() - ai)
+        .cmp(&(bb.len() - bi))
+        .then_with(|| a.cmp(b))
+}
+
+fn cleaned_stem_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)_cleaned(_\d+)?$").expect("valid cleaned stem regex"))
+}
+
+fn is_skipped_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+        || name.eq_ignore_ascii_case("Cleaned")
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata, is_dir: bool) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if is_dir && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_dir;
+    }
+    false
+}
+
+/// Recursively walk `dir` in natural-sorted per-directory order, bounding memory and visited entries
+/// and stopping immediately once `MAX_SCAN_FILES` supported files have been collected.
+fn walk_dir_scan(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    visited: &mut usize,
+    result: &mut ScanResult,
+) {
+    if depth > MAX_SCAN_DEPTH || result.truncated || *visited >= MAX_VISITED_ENTRIES {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        entries.push((name.to_string(), entry.path()));
+    }
+    entries.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+
+    for (name, path) in entries {
+        if result.truncated || *visited >= MAX_VISITED_ENTRIES {
+            return;
+        }
+        *visited += 1;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        // Recursive walks skip symlinks / NTFS reparse points to prevent cycles and outside traversal.
+        if is_reparse_or_symlink(&meta, is_dir) {
+            continue;
+        }
+        if is_dir {
+            if is_skipped_dir_name(&name) {
+                continue;
+            }
+            walk_dir_scan(&path, depth + 1, seen, visited, result);
+        } else if meta.is_file() {
+            let e = ext(&path);
+            if RAW_EXTENSIONS.contains(&e.as_str()) {
+                result.skipped_raw += 1;
+                continue;
+            }
+            if !SUPPORTED_EXTENSIONS.contains(&e.as_str()) {
+                result.skipped_unsupported += 1;
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if cleaned_stem_regex().is_match(stem) {
+                result.skipped_cleaned += 1;
+                continue;
+            }
+            let norm_file = normalize_os_path(&path);
+            let path_str = norm_file.to_string_lossy().to_string();
+            let key = path_dedupe_key(&path_str);
+            if !seen.insert(key) {
+                continue;
+            }
+            if result.files.len() >= MAX_SCAN_FILES {
+                result.truncated = true;
+                return;
+            }
+            let file_name = norm_file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("audio")
+                .to_string();
+            result.files.push(ScannedFile {
+                path: path_str,
+                file_name,
+                extension: e,
+                size_bytes: meta.len(),
+            });
+        }
+    }
+}
+
+pub fn scan_paths(inputs: &[PathBuf]) -> ScanResult {
+    let mut result = ScanResult {
+        files: Vec::new(),
+        skipped_unsupported: 0,
+        skipped_raw: 0,
+        skipped_cleaned: 0,
+        truncated: false,
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut visited: usize = 0;
+
+    for input in inputs {
+        if result.truncated {
+            break;
+        }
+        let norm = normalize_os_path(input);
+        // Intentionally follow explicit user-dropped symlinks (e.g. NAS/editing alias clips or folders),
+        // while recursive walks strictly skip symlinks/reparse points via `symlink_metadata` to prevent cycles.
+        let Ok(meta) = fs::metadata(&norm) else {
+            result.skipped_unsupported += 1;
+            continue;
+        };
+
+        if meta.is_file() {
+            let e = ext(&norm);
+            if RAW_EXTENSIONS.contains(&e.as_str()) {
+                result.skipped_raw += 1;
+                continue;
+            }
+            if !SUPPORTED_EXTENSIONS.contains(&e.as_str()) {
+                result.skipped_unsupported += 1;
+                continue;
+            }
+            let path_str = norm.to_string_lossy().to_string();
+            let key = path_dedupe_key(&path_str);
+            if !seen.insert(key) {
+                continue;
+            }
+            if result.files.len() >= MAX_SCAN_FILES {
+                result.truncated = true;
+                return result;
+            }
+            let file_name = norm
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("audio")
+                .to_string();
+            result.files.push(ScannedFile {
+                path: path_str,
+                file_name,
+                extension: e,
+                size_bytes: meta.len(),
+            });
+        } else if meta.is_dir() {
+            walk_dir_scan(&norm, 0, &mut seen, &mut visited, &mut result);
+        } else {
+            result.skipped_unsupported += 1;
+        }
+    }
+
+    result
+}
+
+pub fn unique_path_in(dir: &Path, file_name: &str) -> PathBuf {
+    let base = dir.join(file_name);
+    if !base.exists() {
+        return normalize_os_path(&base);
+    }
+    let name_path = Path::new(file_name);
+    let stem = name_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let extension = name_path.extension().and_then(|s| s.to_str());
+
+    for n in 2..10000 {
+        let candidate_name = match extension {
+            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+            _ => format!("{stem}_{n}"),
+        };
+        let p = dir.join(candidate_name);
+        if !p.exists() {
+            return normalize_os_path(&p);
+        }
+    }
+    let fallback = match extension {
+        Some(e) if !e.is_empty() => format!("{stem}_{}.{e}", Uuid::new_v4()),
+        _ => format!("{stem}_{}", Uuid::new_v4()),
+    };
+    normalize_os_path(&dir.join(fallback))
+}
 
 /// Normalize a path into a clean OS-native absolute path (resolving `..`, normalizing separators,
 /// and stripping Windows `\\?\` verbatim prefixes so Explorer, Win32 Clipboard, and OLE Drag work reliably).
@@ -263,6 +549,7 @@ pub fn export_final_media(
     probed: &ProbedMedia,
     settings: &ExportSettings,
     out_path: &Path,
+    job: Option<&ActiveJobHandle>,
 ) -> Result<PathBuf, String> {
     let parent = out_path.parent().ok_or("Output has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -317,14 +604,66 @@ pub fn export_final_media(
     } else {
         c.args(["-map", "1:a", "-af", &filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
     }
-    command_hidden(&mut c).args(["-y"]).arg(&tmp);
-    let result = c.output().map_err(|e| e.to_string()).and_then(|o| {
-        if o.status.success() {
-            Ok(())
+    command_hidden(&mut c)
+        .args(["-y"])
+        .arg(&tmp)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let result = if let Some(handle) = job {
+        if handle.cancel.load(AtomicOrdering::Relaxed) {
+            Err("Cancelled".into())
         } else {
-            Err(String::from_utf8_lossy(&o.stderr).into_owned())
+            match c.spawn() {
+                Err(e) => Err(e.to_string()),
+                Ok(mut child) => {
+                    *handle.child_pid.lock() = Some(child.id());
+                    let stderr_reader = child.stderr.take().map(|mut err| {
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = err.read_to_end(&mut buf);
+                            String::from_utf8_lossy(&buf).into_owned()
+                        })
+                    });
+                    let mut cancelled = false;
+                    let status = loop {
+                        if handle.cancel.load(AtomicOrdering::Relaxed) {
+                            handle.request_cancel();
+                            cancelled = true;
+                            break child.wait();
+                        }
+                        match child.try_wait() {
+                            Ok(Some(st)) => break Ok(st),
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    *handle.child_pid.lock() = None;
+                    let stderr_text = stderr_reader
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    if cancelled {
+                        Err("Cancelled".into())
+                    } else {
+                        match status {
+                            Ok(st) if st.success() => Ok(()),
+                            Ok(_) => Err(stderr_text),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                }
+            }
         }
-    });
+    } else {
+        c.output().map_err(|e| e.to_string()).and_then(|o| {
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).into_owned())
+            }
+        })
+    };
+
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -392,6 +731,86 @@ mod tests {
             assert!(!s.contains('/'), "path should use backslashes on Windows: {s}");
         }
         assert!(clean.exists());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbers_and_ignores_case() {
+        assert_eq!(natural_cmp("clip2.wav", "clip10.wav"), Ordering::Less);
+        assert_eq!(natural_cmp("Clip2.wav", "clip10.wav"), Ordering::Less);
+        assert_eq!(natural_cmp("CLIP10.wav", "clip2.wav"), Ordering::Greater);
+        assert_eq!(natural_cmp("cam2/take1.mov", "cam10/take1.mov"), Ordering::Less);
+        assert_eq!(natural_cmp("cam1/take2.mov", "cam1/take10.mov"), Ordering::Less);
+        assert_eq!(natural_cmp("file_001.wav", "file_2.wav"), Ordering::Less);
+    }
+
+    #[test]
+    fn scan_paths_filters_sorts_dedupes_and_truncates() {
+        let d = std::env::temp_dir().join(format!("ap-scan-{}", Uuid::new_v4()));
+        let sub = d.join("nested");
+        let cleaned_dir = d.join("Cleaned");
+        let hidden_dir = d.join(".hidden");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&cleaned_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+
+        fs::write(d.join("clip10.wav"), b"1").unwrap();
+        fs::write(d.join("clip2.wav"), b"2").unwrap();
+        fs::write(d.join("raw.braw"), b"3").unwrap();
+        fs::write(d.join("notes.txt"), b"4").unwrap();
+        fs::write(d.join("take_cleaned.wav"), b"5").unwrap();
+        let explicit_cleaned = d.join("x_cleaned_2.wav");
+        fs::write(&explicit_cleaned, b"6").unwrap();
+        fs::write(sub.join("a.aif"), b"7").unwrap();
+        fs::write(cleaned_dir.join("inside_cleaned.wav"), b"8").unwrap();
+        fs::write(hidden_dir.join("secret.wav"), b"9").unwrap();
+
+        // Folder scan: skips Cleaned/, .hidden/, *_cleaned*, counts .braw & .txt, sorts naturally
+        let res = scan_paths(std::slice::from_ref(&d));
+        let names: Vec<&str> = res.files.iter().map(|f| f.file_name.as_str()).collect();
+        assert_eq!(names, vec!["clip2.wav", "clip10.wav", "a.aif"]);
+        assert_eq!(res.skipped_raw, 1);
+        assert_eq!(res.skipped_cleaned, 2);
+        assert_eq!(res.skipped_unsupported, 1);
+        assert!(!res.truncated);
+
+        // Explicit _cleaned file IS kept, and duplicates are deduped
+        let res2 = scan_paths(&[explicit_cleaned.clone(), explicit_cleaned.clone(), d.clone()]);
+        assert_eq!(res2.files[0].file_name, "x_cleaned_2.wav");
+        assert_eq!(res2.files.len(), 4);
+
+        // 501-file cap sets truncated = true and returns exactly 500
+        let cap_dir = d.join("many");
+        fs::create_dir_all(&cap_dir).unwrap();
+        for i in 0..501 {
+            fs::write(cap_dir.join(format!("c{i}.wav")), b"").unwrap();
+        }
+        let res_cap = scan_paths(&[cap_dir]);
+        assert_eq!(res_cap.files.len(), MAX_SCAN_FILES);
+        assert!(res_cap.truncated);
+        assert_eq!(res_cap.files[0].file_name, "c0.wav");
+        assert_eq!(res_cap.files[2].file_name, "c2.wav");
+        assert_eq!(res_cap.files[10].file_name, "c10.wav");
+
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn unique_path_in_increments_suffix() {
+        let d = std::env::temp_dir().join(format!("ap-uniq-{}", Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+
+        let p1 = unique_path_in(&d, "a.wav");
+        assert_eq!(p1.file_name().unwrap(), "a.wav");
+        fs::write(&p1, b"").unwrap();
+
+        let p2 = unique_path_in(&d, "a.wav");
+        assert_eq!(p2.file_name().unwrap(), "a_2.wav");
+        fs::write(&p2, b"").unwrap();
+
+        let p3 = unique_path_in(&d, "a.wav");
+        assert_eq!(p3.file_name().unwrap(), "a_3.wav");
+
         let _ = fs::remove_dir_all(d);
     }
 }

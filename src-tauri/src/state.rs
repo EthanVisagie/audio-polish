@@ -1,12 +1,17 @@
 use crate::engine::ActiveJobHandle;
-use crate::media::ProbedMedia;
+use crate::media::{self, ProbedMedia};
 use crate::playback::AudioPlayer;
-use crate::types::{ExportSettings, MediaInfo, Preset, PreviewResult};
-use parking_lot::Mutex;
+use crate::types::{ExportSettings, MediaInfo, Preset, PreviewResult, QueueProbeEvent};
+use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tauri::{AppHandle, Emitter};
+
+const MAX_PROBE_WORKERS: usize = 3;
+const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreviewCacheKey {
@@ -19,17 +24,17 @@ pub struct PreviewCacheKey {
 #[derive(Debug, Clone)]
 pub struct CachedPreview {
     pub result: PreviewResult,
-    pub orig_samples: Vec<f32>,
-    pub clean_samples: Vec<f32>,
-    pub noise_samples: Vec<f32>,
+    pub orig_samples: Arc<Vec<f32>>,
+    pub clean_samples: Arc<Vec<f32>>,
+    pub noise_samples: Arc<Vec<f32>>,
     /// Precomputed STFT original-phase spectral buffer for real-time 0–99% blending on Full Rescue (Sidon).
-    pub blend_samples: Option<Vec<f32>>,
+    pub blend_samples: Option<Arc<Vec<f32>>>,
     pub sample_rate: u32,
 }
 
 impl CachedPreview {
     pub fn approx_bytes(&self) -> usize {
-        let blend_len = self.blend_samples.as_ref().map_or(0, Vec::len);
+        let blend_len = self.blend_samples.as_ref().map_or(0, |v| v.len());
         (self.orig_samples.len() + self.clean_samples.len() + self.noise_samples.len() + blend_len)
             * std::mem::size_of::<f32>()
     }
@@ -118,18 +123,176 @@ pub struct LoadedMediaSession {
     pub working_samples_len: usize,
 }
 
+struct ProbeQueueInner {
+    pending: VecDeque<(u64, String)>,
+    app: Option<AppHandle>,
+}
+
+/// Shared bounded worker pool (max 3 concurrent `ffprobe` processes) with generation filtering
+/// so superseded queue loads never waste CPU or emit stale probe events.
+pub struct ProbePool {
+    gen: AtomicU64,
+    workers_started: AtomicUsize,
+    inner: Mutex<ProbeQueueInner>,
+    cv: Condvar,
+}
+
+impl ProbePool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gen: AtomicU64::new(0),
+            workers_started: AtomicUsize::new(0),
+            inner: Mutex::new(ProbeQueueInner {
+                pending: VecDeque::new(),
+                app: None,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn enqueue(self: &Arc<Self>, app: AppHandle, paths: Vec<String>, reset: bool) {
+        let target_gen = if reset {
+            self.gen.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.gen.load(Ordering::SeqCst)
+        };
+        let to_spawn = {
+            let mut inner = self.inner.lock();
+            inner.app = Some(app);
+            if reset {
+                inner.pending.clear();
+            }
+            for p in paths {
+                inner.pending.push_back((target_gen, p));
+            }
+            let queued = inner.pending.len();
+            if queued == 0 {
+                0
+            } else {
+                let desired = queued.min(MAX_PROBE_WORKERS);
+                let mut cur = self.workers_started.load(Ordering::Acquire);
+                let mut spawn = 0;
+                while cur < desired {
+                    match self.workers_started.compare_exchange(
+                        cur,
+                        desired,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            spawn = desired - cur;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                spawn
+            }
+        };
+
+        for idx in 0..to_spawn {
+            let pool = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name(format!("audiopolish-probe-{idx}"))
+                .spawn(move || pool.worker_loop());
+        }
+        self.cv.notify_all();
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        loop {
+            let (gen, path, app) = {
+                let mut inner = self.inner.lock();
+                while inner.pending.is_empty() {
+                    self.cv.wait(&mut inner);
+                }
+                let Some((gen, path)) = inner.pending.pop_front() else {
+                    continue;
+                };
+                let app = inner.app.clone();
+                (gen, path, app)
+            };
+            if gen != self.gen.load(Ordering::SeqCst) {
+                continue;
+            }
+            let ev = match media::probe_media(Path::new(&path)) {
+                Ok(m) => QueueProbeEvent {
+                    path,
+                    duration_sec: Some(m.duration_sec),
+                    is_video: m.is_video,
+                    error: None,
+                },
+                Err(e) => QueueProbeEvent {
+                    path,
+                    duration_sec: None,
+                    is_video: false,
+                    error: Some(e),
+                },
+            };
+            if gen != self.gen.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(app) = app {
+                let _ = app.emit("queue-probe", ev);
+            }
+        }
+    }
+}
+
+fn cleanup_stale_temp_dirs(current_session_dir: &Path) {
+    let now = SystemTime::now();
+    let is_stale = |path: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        now.duration_since(modified).map_or(false, |age| age > STALE_TEMP_AGE)
+    };
+
+    let tmp_root = std::env::temp_dir();
+    let ap_root = tmp_root.join("AudioPolish");
+    if let Ok(entries) = std::fs::read_dir(&ap_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == current_session_dir {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("session-") && is_stale(&path) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&tmp_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("audio-polish-")
+                && path.is_dir()
+                && is_stale(&path)
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub temp_dir: PathBuf,
     pub settings: Mutex<ExportSettings>,
     pub current_media: Mutex<Option<LoadedMediaSession>>,
     pub preview_cache: Mutex<PreviewCache>,
     pub last_cleaned_output: Mutex<Option<PathBuf>>,
-    /// Monotonic session & preview generation counters preventing stale background jobs from overwriting newer state.
+    /// Monotonic session, preview, and clean generation counters preventing stale background jobs from overwriting newer state.
     pub media_gen: AtomicU64,
     pub preview_gen: AtomicU64,
+    pub clean_job_id: AtomicU64,
     /// Independent per-invocation job handles so cancelling an old job never races with a newly started one.
     pub active_preview_job: Mutex<Option<Arc<ActiveJobHandle>>>,
     pub active_clean_job: Mutex<Option<Arc<ActiveJobHandle>>>,
+    pub probe_pool: Arc<ProbePool>,
     pub player: Arc<AudioPlayer>,
     pub diagnostics: Mutex<VecDeque<String>>,
 }
@@ -140,6 +303,12 @@ impl AppState {
             .join("AudioPolish")
             .join(format!("session-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&temp_dir);
+
+        // Reap orphaned temp directories (>24h old) from prior crashes without blocking startup.
+        let current_for_cleanup = temp_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("audiopolish-temp-cleanup".into())
+            .spawn(move || cleanup_stale_temp_dirs(&current_for_cleanup));
 
         let settings = Self::load_persisted_settings().unwrap_or_default();
 
@@ -154,8 +323,10 @@ impl AppState {
             last_cleaned_output: Mutex::new(None),
             media_gen: AtomicU64::new(0),
             preview_gen: AtomicU64::new(0),
+            clean_job_id: AtomicU64::new(0),
             active_preview_job: Mutex::new(None),
             active_clean_job: Mutex::new(None),
+            probe_pool: ProbePool::new(),
             player: Arc::new(AudioPlayer::new()),
             diagnostics: Mutex::new(VecDeque::with_capacity(64)),
         }
@@ -177,6 +348,10 @@ impl AppState {
         self.preview_gen.load(Ordering::SeqCst)
     }
 
+    pub fn current_clean_job_id(&self) -> u64 {
+        self.clean_job_id.load(Ordering::SeqCst)
+    }
+
     /// Replace the active preview job handle, cancelling the previous one cleanly without resetting it.
     pub fn start_preview_job(&self) -> (u64, Arc<ActiveJobHandle>) {
         let gen = self.next_preview_gen();
@@ -195,18 +370,20 @@ impl AppState {
         }
     }
 
-    pub fn start_clean_job(&self) -> Arc<ActiveJobHandle> {
+    pub fn start_clean_job(&self) -> (u64, Arc<ActiveJobHandle>) {
         self.cancel_preview_job();
+        let job_id = self.clean_job_id.fetch_add(1, Ordering::SeqCst) + 1;
         let new_handle = Arc::new(ActiveJobHandle::new());
         let prev = self.active_clean_job.lock().replace(Arc::clone(&new_handle));
         if let Some(old) = prev {
             old.request_cancel();
         }
-        new_handle
+        (job_id, new_handle)
     }
 
     pub fn cancel_all_jobs(&self) {
         self.cancel_preview_job();
+        self.clean_job_id.fetch_add(1, Ordering::SeqCst);
         if let Some(old) = self.active_clean_job.lock().take() {
             old.request_cancel();
         }
@@ -279,9 +456,9 @@ mod tests {
                 backend_used: "CPU".into(),
                 used_cpu_fallback: false,
             },
-            orig_samples: vec![0.0; samples],
-            clean_samples: vec![0.0; samples],
-            noise_samples: vec![0.0; samples],
+            orig_samples: Arc::new(vec![0.0; samples]),
+            clean_samples: Arc::new(vec![0.0; samples]),
+            noise_samples: Arc::new(vec![0.0; samples]),
             blend_samples: None,
             sample_rate: 48_000,
         }

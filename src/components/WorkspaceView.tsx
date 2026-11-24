@@ -4,6 +4,17 @@ import WaveformCanvas from "./WaveformCanvas";
 import { MOD } from "../lib/platform";
 import type { ListenMode, MediaInfo, ModelStatus, Preset, PreviewResult } from "../types";
 
+export interface WorkspaceBatchProps {
+  total: number;
+  pendingCount: number;
+  selectedCustom: boolean;
+  running: { index: number; total: number; loading: boolean } | null;
+  onUnlink: () => void;
+  onApplyAll: () => void;
+  onSkip: () => void;
+  switching: boolean;
+}
+
 interface Props {
   media: MediaInfo;
   preset: Preset;
@@ -21,6 +32,7 @@ interface Props {
   etaSec: number | null;
   cachedPresets: Preset[];
   models: ModelStatus[];
+  batch?: WorkspaceBatchProps;
   onPreset: (p: Preset) => void;
   onStrength: (s: number) => void;
   onListenMode: (m: ListenMode) => void;
@@ -153,8 +165,22 @@ export default function WorkspaceView(p: Props) {
     });
   }
 
+  const batch = p.batch;
+  const batchRunning = batch?.running ?? null;
+  const showBatchEta = Boolean(batchRunning) && p.etaSec != null && p.etaSec > 0.5 && p.etaSec < 36000;
+
+  const cleanBtnTitle = batch
+    ? batchRunning
+      ? `Cancel · ${MOD}↵${showBatchEta ? ` · ~${fmtEta(p.etaSec!)} left` : ""}`
+      : batch.pendingCount > 0
+        ? `Clean All · ${MOD}↵`
+        : `Show Results · ${MOD}↵`
+    : p.cleaning
+      ? `Cancel · ${MOD}↵`
+      : `Clean Audio · ${MOD}↵`;
+
   return (
-    <div className="workspace">
+    <div className={"workspace" + (batchRunning ? " running" : "")}>
       <div className="left-col">
         <div className="presets">
           {PRESETS.map((pr, idx) => {
@@ -166,7 +192,7 @@ export default function WorkspaceView(p: Props) {
               <div
                 key={pr.id}
                 role="button"
-                tabIndex={0}
+                tabIndex={batchRunning ? -1 : 0}
                 aria-pressed={active}
                 title={`${pr.label} · ${idx + 1}${cached ? " — preview ready" : ""}`}
                 className={"preset" + (active ? " active" : "") + (cached ? " cached" : "")}
@@ -226,6 +252,7 @@ export default function WorkspaceView(p: Props) {
             max={100}
             step={1}
             value={p.strength}
+            disabled={Boolean(batchRunning)}
             aria-label="Cleanup strength"
             aria-valuetext={`${p.strength}%`}
             className="strength-slider"
@@ -235,14 +262,66 @@ export default function WorkspaceView(p: Props) {
           />
         </div>
 
+        {batch && (
+          <div className={"batch-row" + (!batchRunning && batch.selectedCustom ? " custom" : "")}>
+            {batchRunning ? (
+              <>
+                <span className="batch-scope mono tnum">
+                  Clip {batchRunning.index} of {batchRunning.total}
+                </span>
+                <button className="link-btn" onClick={batch.onSkip}>
+                  Skip
+                </button>
+              </>
+            ) : batch.selectedCustom ? (
+              <>
+                <span className="batch-scope">This clip only</span>
+                <button
+                  className="link-btn"
+                  title={`Use these settings on all ${batch.total} clips · ${MOD}⇧A`}
+                  onClick={batch.onApplyAll}
+                >
+                  Apply to all
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="batch-scope">Editing all {batch.total}</span>
+                <button
+                  className="link-btn"
+                  title="Give this clip its own settings"
+                  onClick={batch.onUnlink}
+                >
+                  Just this clip
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         <button
           className={"pill white clean-btn" + (p.cleaning ? " cleaning" : "")}
           style={p.cleaning ? ({ "--p": `${Math.max(0, Math.min(100, p.progress))}%` } as React.CSSProperties) : undefined}
-          title={p.cleaning ? `Cancel · ${MOD}↵` : `Clean Audio · ${MOD}↵`}
+          title={cleanBtnTitle}
           onClick={p.cleaning ? p.onCancel : p.onClean}
         >
           <span className="clean-btn-label">
-            {p.cleaning ? (
+            {batch ? (
+              batchRunning ? (
+                <>
+                  Cancel
+                  <span className="tnum">
+                    {" "}
+                    · {batchRunning.index}/{batchRunning.total}
+                  </span>
+                  <span className="tnum"> · {batchRunning.loading ? "Preparing" : `${pct}%`}</span>
+                </>
+              ) : batch.pendingCount > 0 ? (
+                `Clean All (${batch.pendingCount})`
+              ) : (
+                "Show Results"
+              )
+            ) : p.cleaning ? (
               <>
                 Cancel
                 {pct > 0 && <span className="tnum"> · {pct}%</span>}
@@ -256,7 +335,7 @@ export default function WorkspaceView(p: Props) {
       </div>
 
       <div className="right-col">
-        <div className="wave-wrap">
+        <div className={"wave-wrap" + (batch?.switching ? " switching" : "")}>
           <WaveformCanvas
             media={p.media}
             preset={p.preset}

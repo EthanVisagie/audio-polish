@@ -17,6 +17,9 @@ const ROWS: { keys: string[]; label: string }[] = [
   { keys: [MOD_KEY, "O"], label: "Open file" },
   { keys: [MOD_KEY, "C"], label: "Copy file (Done)" },
   { keys: [MOD_KEY, "S"], label: "Save as (Done)" },
+  { keys: ["[", "]"], label: "Previous / next clip" },
+  { keys: ["Q"], label: "Show queue" },
+  { keys: [MOD_KEY, "⇧", "A"], label: "Apply to all clips" },
 ];
 
 export default function ShortcutSheet({ onClose }: Props) {

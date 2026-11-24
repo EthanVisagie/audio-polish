@@ -10,7 +10,7 @@ use crate::state::{AppState, CachedPreview, LoadedMediaSession, PreviewCacheKey}
 use crate::types::{
     CleanProgressEvent, CleanResult, ExportSettings, HardwareStatus, ListenMode, MediaInfo,
     ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset, PreviewProgressEvent,
-    PreviewResult,
+    PreviewResult, ScanResult,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -115,13 +115,14 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
         return Err(e);
     }
 
-    let (samples, sr, _ch) = match dsp::read_wav_f32(&working_wav) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&working_wav);
-            return Err(e);
-        }
-    };
+    let (waveform_orig, total_frames, sr, _ch) =
+        match dsp::compute_peaks_from_wav(&working_wav, WAVEFORM_BARS) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&working_wav);
+                return Err(e);
+            }
+        };
 
     // If another load_media superseded us while we were extracting, discard cleanly
     if state.current_media_gen() != media_gen {
@@ -132,9 +133,8 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
     let duration_sec = if probed.duration_sec > 0.0 {
         probed.duration_sec
     } else {
-        samples.len() as f64 / sr.max(1) as f64
+        total_frames as f64 / sr.max(1) as f64
     };
-    let waveform_orig = dsp::compute_peaks(&samples, WAVEFORM_BARS);
     let first_speech_sec = dsp::detect_first_speech_sec(&waveform_orig, duration_sec, 10.0);
 
     let file_name = path
@@ -156,20 +156,28 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
         first_speech_sec,
     };
 
-    // Load original audio immediately so Play works even before preview finishes
-    let slice_start = (first_speech_sec * sr as f64) as usize;
-    let slice_end = (slice_start + (10.0 * sr as f64) as usize).min(samples.len());
-    let initial_orig = samples[slice_start.min(samples.len())..slice_end].to_vec();
-    let initial_clean = initial_orig.clone();
-    let initial_noise = vec![0.0; initial_orig.len()];
+    // Load only the initial 10s preview slice so Play works immediately with ~2 MB RAM even on 2-hour podcasts
+    let slice_start = ((first_speech_sec * sr as f64) as usize).min(total_frames);
+    let slice_frames = (10.0 * sr as f64) as usize;
+    let (initial_orig, _, _) = match dsp::read_wav_range_f32(&working_wav, slice_start, slice_frames)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&working_wav);
+            return Err(e);
+        }
+    };
+    let orig_arc = Arc::new(initial_orig);
+    let clean_arc = Arc::clone(&orig_arc);
+    let noise_arc = Arc::new(vec![0.0; orig_arc.len()]);
     state.player.load_buffers(
         media_gen,
         0,
         sr,
         first_speech_sec,
-        initial_orig,
-        initial_clean,
-        initial_noise,
+        orig_arc,
+        clean_arc,
+        noise_arc,
         None,
         true,
         0.0,
@@ -182,12 +190,11 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
         info: info.clone(),
         probed,
         working_wav,
-        working_samples_len: samples.len(),
+        working_samples_len: total_frames,
     });
     if let Some(old_session) = prev {
         let _ = std::fs::remove_file(&old_session.working_wav);
     }
-    state.preview_cache.lock().clear();
     state.push_log(format!(
         "Loaded media: {} ({:.1}s)",
         info.file_name, duration_sec
@@ -283,23 +290,24 @@ async fn render_preview(
         let model_path = models::find_model_path(preset, &models_dir)
             .ok_or_else(|| format!("Model for {:?} is not downloaded yet.", preset))?;
 
-        // Extract ±2s context-padded slice from working WAV so preview matches export seamlessly
+        // Extract ±2s context-padded slice from working WAV via seeking range read (~2.6 MB vs ~1.4 GB on 2h podcasts)
         let pad_sec = 2.0_f64;
         let pad_start = (clamped_start - pad_sec).max(0.0);
         let pad_end = (clamped_start + clamped_dur + pad_sec).min(session.info.duration_sec);
         let pad_dur = (pad_end - pad_start).max(0.5);
 
-        let (all_samples, sr, _) = dsp::read_wav_f32(&session.working_wav)?;
-        let s0 = ((pad_start * sr as f64).round() as usize).min(all_samples.len());
-        let s1 = ((pad_end * sr as f64).round() as usize).min(all_samples.len());
+        let (total_frames, sr, _) = dsp::wav_info(&session.working_wav)?;
+        let s0 = ((pad_start * sr as f64).round() as usize).min(total_frames);
+        let s1 = ((pad_end * sr as f64).round() as usize).min(total_frames);
         if s1 <= s0 {
             return Err("Preview window is empty".into());
         }
+        let (padded_orig, sr, _) = dsp::read_wav_range_f32(&session.working_wav, s0, s1 - s0)?;
 
         let id = uuid::Uuid::new_v4();
         let slice_in = TempFileGuard(st.temp_dir.join(format!("prev_in_{id}.wav")));
         let slice_out = TempFileGuard(st.temp_dir.join(format!("prev_out_{id}.wav")));
-        dsp::write_wav_f32(&slice_in.0, &all_samples[s0..s1], sr, 1)?;
+        dsp::write_wav_f32(&slice_in.0, &padded_orig, sr, 1)?;
 
         let hw = engine::detect_hardware();
         let app_cb = app.clone();
@@ -357,19 +365,15 @@ async fn render_preview(
 
         // Trim context padding back to the exact requested preview window
         let trim_lead = (((clamped_start - pad_start) * out_sr as f64).round() as usize)
-            .min(cleaned_padded.len());
+            .min(cleaned_padded.len())
+            .min(padded_orig.len());
         let target_len = ((clamped_dur * out_sr as f64).round() as usize)
-            .min(cleaned_padded.len().saturating_sub(trim_lead));
+            .min(cleaned_padded.len().saturating_sub(trim_lead))
+            .min(padded_orig.len().saturating_sub(trim_lead));
 
-        let orig_start = (s0 + trim_lead).min(all_samples.len());
-        let orig_end = (orig_start + target_len).min(all_samples.len());
-        let orig_trim = all_samples[orig_start..orig_end].to_vec();
-        let clean_trim = cleaned_padded
-            [trim_lead..(trim_lead + orig_trim.len()).min(cleaned_padded.len())]
-            .to_vec();
+        let orig_trim = padded_orig[trim_lead..trim_lead + target_len].to_vec();
+        let clean_trim = cleaned_padded[trim_lead..trim_lead + target_len].to_vec();
         let common_len = orig_trim.len().min(clean_trim.len());
-        let orig_trim = orig_trim[..common_len].to_vec();
-        let clean_trim = clean_trim[..common_len].to_vec();
 
         let phase_coherent = preset != Preset::Rescue;
         let lag_samples = if phase_coherent {
@@ -392,10 +396,10 @@ async fn render_preview(
         // runs sample-by-sample in real time with zero comb-filtering or phase warping.
         let blend_clean = if !phase_coherent {
             let clean_matched: Vec<f32> = clean_trim.iter().map(|&s| s * clean_gain_lin).collect();
-            Some(dsp::stft_magnitude_with_orig_phase(
+            Some(Arc::new(dsp::stft_magnitude_with_orig_phase(
                 &orig_aligned,
                 &clean_matched,
-            ))
+            )))
         } else {
             None
         };
@@ -441,14 +445,18 @@ async fn render_preview(
             return Err("Cancelled".into());
         }
 
+        let orig_arc = Arc::new(orig_aligned);
+        let clean_arc = Arc::new(clean_trim);
+        let noise_arc = Arc::new(noise_samples);
+
         let applied = st.player.load_buffers(
             expected_media_gen,
             preview_gen,
             out_sr,
             clamped_start,
-            orig_aligned.clone(),
-            clean_trim.clone(),
-            noise_samples.clone(),
+            Arc::clone(&orig_arc),
+            Arc::clone(&clean_arc),
+            Arc::clone(&noise_arc),
             blend_clean.clone(),
             phase_coherent,
             gain_match_db,
@@ -462,9 +470,9 @@ async fn render_preview(
             cache_key,
             CachedPreview {
                 result: result.clone(),
-                orig_samples: orig_aligned,
-                clean_samples: clean_trim,
-                noise_samples,
+                orig_samples: orig_arc,
+                clean_samples: clean_arc,
+                noise_samples: noise_arc,
                 blend_samples: blend_clean,
                 sample_rate: out_sr,
             },
@@ -527,6 +535,8 @@ async fn clean_audio(
     preset: Preset,
     strength: f32,
     settings: ExportSettings,
+    expected_path: Option<String>,
+    job_id: Option<u64>,
 ) -> Result<CleanResult, String> {
     let st = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
@@ -536,29 +546,46 @@ async fn clean_audio(
             .clone()
             .ok_or_else(|| "No media loaded".to_string())?;
 
+        if let Some(exp) = expected_path.as_deref() {
+            let exp_n = media::normalize_os_path(Path::new(exp))
+                .to_string_lossy()
+                .to_string();
+            if !media::paths_equal(&exp_n, &session.info.path) {
+                return Err("Queue out of sync — try again".into());
+            }
+        }
+
         let models_dir = PathBuf::from(&settings.models_dir);
         let model_path = models::find_model_path(preset, &models_dir)
             .ok_or_else(|| format!("Model for {:?} is not downloaded yet.", preset))?;
 
-        let job_handle = st.start_clean_job();
+        let (rust_job_id, job_handle) = st.start_clean_job();
+        let event_job_id = job_id.unwrap_or(rust_job_id);
         st.player.pause();
 
         let started = Instant::now();
         let id = uuid::Uuid::new_v4();
         let raw_out_wav = TempFileGuard(st.temp_dir.join(format!("clean_raw_{id}.wav")));
         let blended_wav = TempFileGuard(st.temp_dir.join(format!("clean_blend_{id}.wav")));
+        let progress_source_path = session.info.path.clone();
 
-        let _ = app.emit(
-            "clean-progress",
-            CleanProgressEvent {
-                progress: 0.02,
-                stage: "Starting".into(),
-                eta_sec: None,
-            },
-        );
+        if st.current_clean_job_id() == rust_job_id {
+            let _ = app.emit(
+                "clean-progress",
+                CleanProgressEvent {
+                    job_id: event_job_id,
+                    progress: 0.02,
+                    stage: "Starting".into(),
+                    eta_sec: None,
+                    source_path: progress_source_path.clone(),
+                },
+            );
+        }
 
         let hw = engine::detect_hardware();
         let app_cb = app.clone();
+        let st_cb = Arc::clone(&st);
+        let cb_source_path = progress_source_path.clone();
         let t0 = started;
         let last_permille = std::sync::atomic::AtomicU32::new(0);
         let outcome = engine::run_inference(
@@ -570,6 +597,9 @@ async fn clean_audio(
             hw.free_vram_mb,
             &job_handle,
             move |p, _line| {
+                if st_cb.current_clean_job_id() != rust_job_id {
+                    return;
+                }
                 let scaled = (0.05 + p * 0.85).clamp(0.05, 0.90);
                 let pm = (scaled * 1000.0) as u32;
                 let prev = last_permille.load(std::sync::atomic::Ordering::Relaxed);
@@ -586,9 +616,11 @@ async fn clean_audio(
                 let _ = app_cb.emit(
                     "clean-progress",
                     CleanProgressEvent {
+                        job_id: event_job_id,
                         progress: scaled,
                         stage: "Cleaning".into(),
                         eta_sec: eta,
+                        source_path: cb_source_path.clone(),
                     },
                 );
             },
@@ -598,78 +630,84 @@ async fn clean_audio(
             return Err("Cancelled".into());
         }
 
-        let _ = app.emit(
-            "clean-progress",
-            CleanProgressEvent {
-                progress: 0.92,
-                stage: "Finalizing".into(),
-                eta_sec: None,
-            },
-        );
+        if st.current_clean_job_id() == rust_job_id {
+            let _ = app.emit(
+                "clean-progress",
+                CleanProgressEvent {
+                    job_id: event_job_id,
+                    progress: 0.92,
+                    stage: "Finalizing".into(),
+                    eta_sec: None,
+                    source_path: progress_source_path.clone(),
+                },
+            );
+        }
 
-        let (orig_samples, sr, _) = dsp::read_wav_f32(&session.working_wav)?;
-        let (clean_samples, out_sr, _) = dsp::read_wav_f32(&raw_out_wav.0)?;
         let clamped_strength = if strength.is_finite() {
             strength.clamp(0.0, 1.0)
         } else {
             1.0
         };
 
-        let final_samples = if clamped_strength >= 0.999 {
-            clean_samples
+        // Fully streaming finalize path: zero full-file sample Vecs in RAM (drops 2h podcast peak from ~5.5 GB to ~12 MB)
+        let (export_wav_path, waveform_clean) = if clamped_strength >= 0.999 {
+            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&raw_out_wav.0, WAVEFORM_BARS)?;
+            (&raw_out_wav.0, peaks)
         } else if clamped_strength <= 0.001 {
-            orig_samples
-        } else if preset != Preset::Rescue {
-            let lag = dsp::estimate_lag_samples(&orig_samples, &clean_samples, 24);
-            let common = orig_samples.len().min(clean_samples.len());
-            let orig_al = dsp::align_signal(&orig_samples, lag, common);
-            let gain_db = dsp::compute_speech_gated_gain_db(
-                &orig_al,
-                &clean_samples[..common],
-                out_sr.max(sr),
-            );
-            dsp::blend_strength_phase_coherent(
-                &orig_samples,
-                &clean_samples,
-                lag,
-                gain_db,
-                clamped_strength,
-            )
+            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&session.working_wav, WAVEFORM_BARS)?;
+            (&session.working_wav, peaks)
         } else {
-            dsp::blend_strength_spectral(
-                &orig_samples,
-                &clean_samples,
-                out_sr.max(sr),
-                clamped_strength,
-                Some(&job_handle.cancel),
-            )?
+            if preset != Preset::Rescue {
+                dsp::blend_wav_phase_coherent_streaming(
+                    &session.working_wav,
+                    &raw_out_wav.0,
+                    &blended_wav.0,
+                    clamped_strength,
+                    Some(&job_handle.cancel),
+                )?;
+            } else {
+                dsp::blend_wav_spectral_streaming(
+                    &session.working_wav,
+                    &raw_out_wav.0,
+                    &blended_wav.0,
+                    clamped_strength,
+                    Some(&job_handle.cancel),
+                )?;
+            }
+            if job_handle.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&blended_wav.0, WAVEFORM_BARS)?;
+            (&blended_wav.0, peaks)
         };
 
         if job_handle.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
 
-        let waveform_clean = dsp::compute_peaks(&final_samples, WAVEFORM_BARS);
-        dsp::write_wav_f32(&blended_wav.0, &final_samples, out_sr.max(sr), 1)?;
-
         let source_path = PathBuf::from(&session.info.path);
         let out_path = media::resolve_output_path(&source_path, &settings, session.info.is_video)?;
         let final_path = media::export_final_media(
             &source_path,
-            &blended_wav.0,
+            export_wav_path,
             &session.probed,
             &settings,
             &out_path,
+            Some(&job_handle),
         )?;
 
-        let _ = app.emit(
-            "clean-progress",
-            CleanProgressEvent {
-                progress: 1.0,
-                stage: "Done".into(),
-                eta_sec: Some(0.0),
-            },
-        );
+        if st.current_clean_job_id() == rust_job_id {
+            let _ = app.emit(
+                "clean-progress",
+                CleanProgressEvent {
+                    job_id: event_job_id,
+                    progress: 1.0,
+                    stage: "Done".into(),
+                    eta_sec: Some(0.0),
+                    source_path: progress_source_path,
+                },
+            );
+        }
 
         let file_name = final_path
             .file_name()
@@ -725,18 +763,52 @@ fn get_drag_icon_path(state: State<'_, Arc<AppState>>) -> Result<String, String>
 }
 
 #[tauri::command]
-fn copy_file_to_clipboard(path: String) -> Result<(), String> {
-    let p = media::normalize_os_path(Path::new(&path));
-    if !p.exists() {
-        return Err(format!("Output file no longer exists: {}", p.display()));
+async fn scan_media_paths(paths: Vec<String>) -> Result<ScanResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let inputs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        media::scan_paths(&inputs)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Fire-and-forget: enqueues media paths into the shared bounded probe pool (max 3 concurrent `ffprobe` workers).
+/// Passing `reset = true` advances the probe generation and drops any pending/in-flight probes from a prior queue.
+#[tauri::command]
+fn probe_media_paths(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+    reset: Option<bool>,
+) {
+    let do_reset = reset.unwrap_or(false);
+    if paths.is_empty() && !do_reset {
+        return;
     }
-    let clean_path = p.to_string_lossy().to_string();
+    state.probe_pool.enqueue(app, paths, do_reset);
+}
+
+fn copy_files_to_clipboard_sync(temp_dir: &Path, paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No files to copy".into());
+    }
+    let mut clean_paths = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let p = media::normalize_os_path(Path::new(&raw));
+        if !p.exists() {
+            return Err(format!("Output file no longer exists: {}", p.display()));
+        }
+        clean_paths.push(p.to_string_lossy().to_string());
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let escaped = clean_path.replace('\'', "''");
+        let list_file = TempFileGuard(temp_dir.join(format!("clip_{}.txt", uuid::Uuid::new_v4())));
+        std::fs::write(&list_file.0, clean_paths.join("\r\n")).map_err(|e| e.to_string())?;
+        let escaped = list_file.0.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $col = New-Object System.Collections.Specialized.StringCollection; [void]$col.Add('{}'); [System.Windows.Forms.Clipboard]::SetFileDropList($col)",
+            "Add-Type -AssemblyName System.Windows.Forms; $c = New-Object System.Collections.Specialized.StringCollection; Get-Content -LiteralPath '{}' -Encoding UTF8 | Where-Object {{ $_ -ne '' }} | ForEach-Object {{ [void]$c.Add($_) }}; [System.Windows.Forms.Clipboard]::SetFileDropList($c)",
             escaped
         );
         let out = std::process::Command::new("powershell")
@@ -751,10 +823,11 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = clean_path.replace('"', "\\\"");
-        let script = format!("set the clipboard to (POSIX file \"{}\")", escaped);
+        let _ = temp_dir;
+        let json_paths = serde_json::to_string(&clean_paths).map_err(|e| e.to_string())?;
+        let script = "function run(argv) { ObjC.import('AppKit'); var paths = JSON.parse(argv[0]); var pb = $.NSPasteboard.generalPasteboard; pb.clearContents; pb.writeObjects($(paths.map(function(p) { return $.NSURL.fileURLWithPath(p); }))); }";
         let out = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-l", "JavaScript", "-e", script, &json_paths])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -764,8 +837,88 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = (temp_dir, clean_paths);
         Err("File clipboard copy is supported on Windows and macOS".into())
     }
+}
+
+#[tauri::command]
+async fn copy_files_to_clipboard(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    let temp_dir = state.temp_dir.clone();
+    tokio::task::spawn_blocking(move || copy_files_to_clipboard_sync(&temp_dir, paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_file_to_clipboard(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    copy_files_to_clipboard(state, vec![path]).await
+}
+
+#[tauri::command]
+async fn export_files_to_folder(
+    paths: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let dest = media::normalize_os_path(Path::new(&dest_dir));
+        std::fs::create_dir_all(&dest).map_err(|e| format!("Couldn't create folder: {e}"))?;
+        let total = paths.len();
+        let mut saved = Vec::with_capacity(total);
+        let fmt_err = |saved_count: usize, file_name: &str, reason: &str| {
+            if saved_count > 0 {
+                format!("Saved {saved_count} of {total} files before error on {file_name}: {reason}")
+            } else {
+                format!("Couldn't save {file_name}: {reason}")
+            }
+        };
+        for raw in paths {
+            let src = media::normalize_os_path(Path::new(&raw));
+            let file_name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cleaned.wav")
+                .to_string();
+            if !src.exists() {
+                return Err(fmt_err(saved.len(), &file_name, "file not found"));
+            }
+            let direct = dest.join(&file_name);
+            if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(&src), std::fs::canonicalize(&direct)) {
+                if cs == cd {
+                    saved.push(src.to_string_lossy().to_string());
+                    continue;
+                }
+            }
+            let dst = media::unique_path_in(&dest, &file_name);
+            if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(&src), std::fs::canonicalize(&dst)) {
+                if cs == cd {
+                    saved.push(dst.to_string_lossy().to_string());
+                    continue;
+                }
+            }
+            let tmp = dest.join(format!(
+                "{file_name}.audiopolish.{}.tmp",
+                uuid::Uuid::new_v4()
+            ));
+            if let Err(e) = std::fs::copy(&src, &tmp) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(fmt_err(saved.len(), &file_name, &e.to_string()));
+            }
+            if let Err(e) = media::replace_file_atomic(&tmp, &dst) {
+                return Err(fmt_err(saved.len(), &file_name, &e));
+            }
+            saved.push(dst.to_string_lossy().to_string());
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -911,8 +1064,12 @@ pub fn run() {
             clean_audio,
             cancel_active_job,
             get_drag_icon_path,
+            scan_media_paths,
+            probe_media_paths,
+            copy_files_to_clipboard,
             copy_file_to_clipboard,
             export_save_as,
+            export_files_to_folder,
             reveal_in_folder,
             copy_diagnostics
         ])

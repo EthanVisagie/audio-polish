@@ -73,9 +73,33 @@ export interface PlaybackState {
 }
 
 export interface CleanProgressEvent {
+  job_id: number;
   progress: number;
   stage: string;
   eta_sec: number | null;
+  source_path: string;
+}
+
+export interface ScannedFile {
+  path: string;
+  file_name: string;
+  extension: string;
+  size_bytes: number;
+}
+
+export interface ScanResult {
+  files: ScannedFile[];
+  skipped_unsupported: number;
+  skipped_raw: number;
+  skipped_cleaned: number;
+  truncated: boolean;
+}
+
+export interface QueueProbeEvent {
+  path: string;
+  duration_sec: number | null;
+  is_video: boolean;
+  error: string | null;
 }
 
 export interface PreviewProgressEvent {

@@ -1,24 +1,30 @@
+import type { ReactNode } from "react";
 import { Keyboard, Settings } from "lucide-react";
 
 interface Props {
   fileName: string | null;
+  center?: ReactNode;
   onToggleSettings: () => void;
   settingsOpen: boolean;
   helpOpen: boolean;
   onToggleHelp: () => void;
 }
 
-export default function TopBar({ fileName, onToggleSettings, settingsOpen, helpOpen, onToggleHelp }: Props) {
+export default function TopBar({ fileName, center, onToggleSettings, settingsOpen, helpOpen, onToggleHelp }: Props) {
   return (
     <header className="topbar">
       <div className="brand">Audio Polish</div>
-      <div className="topbar-file mono" title={fileName ?? ""}>
-        {fileName && (
-          <span key={fileName} className="topbar-file-name">
-            {fileName}
-          </span>
-        )}
-      </div>
+      {center !== undefined ? (
+        center
+      ) : (
+        <div className="topbar-file mono" title={fileName ?? ""}>
+          {fileName && (
+            <span key={fileName} className="topbar-file-name">
+              {fileName}
+            </span>
+          )}
+        </div>
+      )}
       <div className="topbar-right">
         <button
           className={"icon-btn" + (helpOpen ? " active" : "")}

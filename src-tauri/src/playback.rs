@@ -9,13 +9,13 @@ use std::sync::Arc;
 struct AudioShared {
     sample_rate: u32,
     /// Original 48 kHz mono float32 samples for the loaded playback window (aligned to clean).
-    orig: Vec<f32>,
+    orig: Arc<Vec<f32>>,
     /// Cleaned 48 kHz mono float32 samples (lag-aligned to orig when phase-coherent).
-    clean: Vec<f32>,
+    clean: Arc<Vec<f32>>,
     /// Noise-only residual (orig_aligned - clean) for Isolate Voice.
-    noise: Vec<f32>,
+    noise: Arc<Vec<f32>>,
     /// Precomputed STFT original-phase target buffer (`|STFT(sidon)| × ∠Original`) for 0..99% Full Rescue blending.
-    blend_clean: Option<Vec<f32>>,
+    blend_clean: Option<Arc<Vec<f32>>>,
     /// Whether time-domain dry/wet blending is phase-coherent (`true` for Isolate/Enhance, `false` for Sidon).
     phase_coherent: bool,
     /// Linear gain multiplier applied to `clean` during A/B preview for speech-gated LUFS matching.
@@ -144,11 +144,12 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn new() -> Self {
+        let empty = Arc::new(Vec::new());
         let shared = Arc::new(Mutex::new(AudioShared {
             sample_rate: 48_000,
-            orig: Vec::new(),
-            clean: Vec::new(),
-            noise: Vec::new(),
+            orig: Arc::clone(&empty),
+            clean: Arc::clone(&empty),
+            noise: empty,
             blend_clean: None,
             phase_coherent: true,
             clean_gain_linear: 1.0,
@@ -257,6 +258,7 @@ impl AudioPlayer {
 
     /// Load a sample-locked Original + Cleaned + Noise preview window into the native player.
     /// Atomically checks `(media_gen, preview_gen)` under the player lock so stale renders can never overwrite newer audio.
+    /// Drops replaced audio buffers *after* releasing the mutex so the real-time cpal callback never stalls on deallocation.
     /// Returns `true` if applied, `false` if rejected as stale.
     #[allow(clippy::too_many_arguments)]
     pub fn load_buffers(
@@ -265,71 +267,77 @@ impl AudioPlayer {
         preview_gen: u64,
         sample_rate: u32,
         window_start_sec: f64,
-        orig: Vec<f32>,
-        clean: Vec<f32>,
-        noise: Vec<f32>,
-        blend_clean: Option<Vec<f32>>,
+        orig: Arc<Vec<f32>>,
+        clean: Arc<Vec<f32>>,
+        noise: Arc<Vec<f32>>,
+        blend_clean: Option<Arc<Vec<f32>>>,
         phase_coherent: bool,
         gain_match_db: f32,
         preserve_playing: bool,
     ) -> bool {
-        let mut g = self.shared.lock();
-        if media_gen < g.applied_media_gen
-            || (media_gen == g.applied_media_gen && preview_gen < g.applied_preview_gen)
-        {
-            return false;
-        }
-        let old_media_gen = g.applied_media_gen;
-        let old_window_start = g.window_start_sec;
-        let old_abs_sec = old_window_start + (g.cursor as f64 / g.sample_rate.max(1) as f64);
+        let old_buffers = {
+            let mut g = self.shared.lock();
+            if media_gen < g.applied_media_gen
+                || (media_gen == g.applied_media_gen && preview_gen < g.applied_preview_gen)
+            {
+                return false;
+            }
+            let old_media_gen = g.applied_media_gen;
+            let old_window_start = g.window_start_sec;
+            let old_abs_sec = old_window_start + (g.cursor as f64 / g.sample_rate.max(1) as f64);
 
-        g.applied_media_gen = media_gen;
-        g.applied_preview_gen = preview_gen;
+            g.applied_media_gen = media_gen;
+            g.applied_preview_gen = preview_gen;
 
-        let len = orig.len().min(clean.len());
-        let was_playing = g.playing;
-        let new_dur_sec = len as f64 / sample_rate.max(1) as f64;
-        let new_window_end = window_start_sec + new_dur_sec;
+            let len = orig.len().min(clean.len());
+            let was_playing = g.playing;
+            let new_dur_sec = len as f64 / sample_rate.max(1) as f64;
+            let new_window_end = window_start_sec + new_dur_sec;
 
-        g.sample_rate = sample_rate;
-        g.window_start_sec = window_start_sec;
-        g.orig = orig;
-        g.clean = clean;
-        g.noise = noise;
-        g.blend_clean = blend_clean;
-        g.phase_coherent = phase_coherent;
-        g.clean_gain_linear = 10f32.powf(gain_match_db / 20.0);
-        g.sidon_full_mix = if g.strength >= 0.995 { 1.0 } else { 0.0 };
-        g.loop_start = 0;
-        g.loop_end = len;
+            g.sample_rate = sample_rate;
+            g.window_start_sec = window_start_sec;
+            let old_orig = std::mem::replace(&mut g.orig, orig);
+            let old_clean = std::mem::replace(&mut g.clean, clean);
+            let old_noise = std::mem::replace(&mut g.noise, noise);
+            let old_blend = std::mem::replace(&mut g.blend_clean, blend_clean);
+            g.phase_coherent = phase_coherent;
+            g.clean_gain_linear = 10f32.powf(gain_match_db / 20.0);
+            g.sidon_full_mix = if g.strength >= 0.995 { 1.0 } else { 0.0 };
+            g.loop_start = 0;
+            g.loop_end = len;
 
-        if len == 0 {
-            g.cursor = 0;
-            g.pending_seek_sec = None;
-        } else if let Some(target_sec) = g.pending_seek_sec.take() {
-            if target_sec >= window_start_sec - 0.05 && target_sec <= new_window_end + 0.05 {
-                let rel = (target_sec - window_start_sec).max(0.0);
+            if len == 0 {
+                g.cursor = 0;
+                g.pending_seek_sec = None;
+            } else if let Some(target_sec) = g.pending_seek_sec.take() {
+                if target_sec >= window_start_sec - 0.05 && target_sec <= new_window_end + 0.05 {
+                    let rel = (target_sec - window_start_sec).max(0.0);
+                    g.cursor = ((rel * sample_rate as f64) as usize).min(len.saturating_sub(1));
+                } else {
+                    g.cursor = 0;
+                }
+            } else if old_media_gen == media_gen
+                && (window_start_sec - old_window_start).abs() < 0.05
+            {
+                // Same bracket (e.g. A/B/C preset switch): preserve exact sample cursor seamlessly
+                if g.cursor >= len {
+                    g.cursor = 0;
+                }
+            } else if old_media_gen == media_gen
+                && old_abs_sec >= window_start_sec
+                && old_abs_sec < new_window_end
+            {
+                // Overlapping bracket shift: preserve absolute timeline position
+                let rel = (old_abs_sec - window_start_sec).max(0.0);
                 g.cursor = ((rel * sample_rate as f64) as usize).min(len.saturating_sub(1));
             } else {
                 g.cursor = 0;
             }
-        } else if old_media_gen == media_gen && (window_start_sec - old_window_start).abs() < 0.05 {
-            // Same bracket (e.g. A/B/C preset switch): preserve exact sample cursor seamlessly
-            if g.cursor >= len {
-                g.cursor = 0;
-            }
-        } else if old_media_gen == media_gen
-            && old_abs_sec >= window_start_sec
-            && old_abs_sec < new_window_end
-        {
-            // Overlapping bracket shift: preserve absolute timeline position
-            let rel = (old_abs_sec - window_start_sec).max(0.0);
-            g.cursor = ((rel * sample_rate as f64) as usize).min(len.saturating_sub(1));
-        } else {
-            g.cursor = 0;
-        }
 
-        g.playing = preserve_playing && was_playing && len > 0;
+            g.playing = preserve_playing && was_playing && len > 0;
+            (old_orig, old_clean, old_noise, old_blend)
+        };
+        drop(old_buffers);
         true
     }
 

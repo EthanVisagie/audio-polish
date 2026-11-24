@@ -15,6 +15,8 @@ import type {
   PreviewProgressEvent,
   PreviewResult,
   Preset,
+  QueueProbeEvent,
+  ScanResult,
 } from "../types";
 
 export const isTauri = (): boolean => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -42,19 +44,37 @@ export type PlaybackAction = "play" | "pause" | "seek" | "set_mode" | "set_stren
 export const playbackControl = (action: PlaybackAction, value: number | string | boolean | null = null) =>
   call<PlaybackState>("playback_control", { action, value });
 
-export const cleanAudio = (preset: Preset, strength: number, settings: ExportSettings) =>
-  call<CleanResult>("clean_audio", { preset, strength, settings });
+export const cleanAudio = (
+  preset: Preset,
+  strength: number,
+  settings: ExportSettings,
+  expectedPath?: string,
+  jobId?: number,
+) =>
+  call<CleanResult>("clean_audio", {
+    preset,
+    strength,
+    settings,
+    expectedPath: expectedPath ?? null,
+    jobId: jobId ?? null,
+  });
 export const cancelActiveJob = () => call<void>("cancel_active_job");
+export const scanMediaPaths = (paths: string[]) => call<ScanResult>("scan_media_paths", { paths });
+export const probeMediaPaths = (paths: string[], reset = false) =>
+  call<void>("probe_media_paths", { paths, reset });
 export const copyFileToClipboard = (path: string) => call<void>("copy_file_to_clipboard", { path });
+export const copyFilesToClipboard = (paths: string[]) => call<void>("copy_files_to_clipboard", { paths });
 export const exportSaveAs = (sourcePath: string, destPath: string) =>
   call<string>("export_save_as", { sourcePath, destPath });
+export const exportFilesToFolder = (paths: string[], destDir: string) =>
+  call<string[]>("export_files_to_folder", { paths, destDir });
 export const revealInFolder = (path: string) => call<void>("reveal_in_folder", { path });
 export const copyDiagnostics = () => call<string>("copy_diagnostics");
 export const getDragIconPath = () => call<string>("get_drag_icon_path");
 
-export async function startNativeDrag(filePath: string, iconPath: string): Promise<void> {
+export async function startNativeDrag(paths: string | string[], iconPath: string): Promise<void> {
   if (!isTauri()) throw new Error("Backend unavailable (not running inside Tauri)");
-  await startDrag({ item: [filePath], icon: iconPath, mode: "copy" });
+  await startDrag({ item: Array.isArray(paths) ? paths : [paths], icon: iconPath, mode: "copy" });
 }
 
 const noop = () => {};
@@ -69,16 +89,23 @@ export const onModelDownloadProgress = (cb: (e: ModelDownloadProgressEvent) => v
   on("model-download-progress", cb);
 export const onPlaybackPosition = (cb: (e: { position_sec: number; playing: boolean }) => void) =>
   on("playback-position", cb);
+export const onQueueProbe = (cb: (e: QueueProbeEvent) => void) => on("queue-probe", cb);
 
-export const MEDIA_EXTENSIONS = ["mp4", "mov", "mkv", "mxf", "webm", "wav", "flac", "aiff", "mp3", "m4a"];
+export const MEDIA_EXTENSIONS = ["mp4", "mov", "mkv", "mxf", "webm", "wav", "flac", "aiff", "aif", "mp3", "m4a"];
 
-export async function pickMediaFile(): Promise<string | null> {
-  if (!isTauri()) return null;
+export async function pickMediaFiles(): Promise<string[]> {
+  if (!isTauri()) return [];
   const r = await open({
-    multiple: false,
+    multiple: true,
     directory: false,
     filters: [{ name: "Audio / Video", extensions: MEDIA_EXTENSIONS }],
   });
+  return Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
+}
+
+export async function pickFolder(title = "Choose folder"): Promise<string | null> {
+  if (!isTauri()) return null;
+  const r = await open({ directory: true, multiple: false, title });
   return typeof r === "string" ? r : null;
 }
 

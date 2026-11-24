@@ -142,9 +142,36 @@ pub struct PlaybackState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanProgressEvent {
+    pub job_id: u64,
     pub progress: f32,
     pub stage: String,
     pub eta_sec: Option<f64>,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScannedFile {
+    pub path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanResult {
+    pub files: Vec<ScannedFile>,
+    pub skipped_unsupported: u32,
+    pub skipped_raw: u32,
+    pub skipped_cleaned: u32,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueProbeEvent {
+    pub path: String,
+    pub duration_sec: Option<f64>,
+    pub is_video: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

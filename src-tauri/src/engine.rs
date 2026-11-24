@@ -135,6 +135,18 @@ pub fn choose_reuse_chunk_sec(free_vram_mb: Option<u64>) -> f32 {
         _ => 4.0,
     }
 }
+
+/// Choose Sidon chunk duration and whether to force CPU based on available GPU VRAM
+/// so 4–6 GB GPUs never OOM on long podcasts.
+/// Returns `(chunk_sec, force_cpu)`.
+pub fn choose_sidon_chunk_sec(free_vram_mb: Option<u64>) -> (f64, bool) {
+    match free_vram_mb {
+        Some(vram) if vram < 1800 => (25.0, true),
+        Some(vram) if vram < 3500 => (12.0, false),
+        Some(vram) if vram < 5000 => (18.0, false),
+        _ => (25.0, false),
+    }
+}
 pub struct InferenceOutcome {
     pub backend_used: String,
     pub used_cpu_fallback: bool,
@@ -323,12 +335,15 @@ impl ProgressTracker {
     }
 }
 
-fn pipe_lines<R: Read + Send + 'static>(reader: R, tx: std::sync::mpsc::Sender<String>) {
+fn pipe_lines<R: Read + Send + 'static>(
+    reader: R,
+    tx: std::sync::mpsc::Sender<String>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         for line in BufReader::new(reader).lines().flatten() {
             let _ = tx.send(line);
         }
-    });
+    })
 }
 
 fn run_cli(
@@ -342,19 +357,15 @@ fn run_cli(
     let mut child = hidden(&mut c).spawn().map_err(|e| e.to_string())?;
     *job.child_pid.lock() = child.id().into();
     let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(out) = child.stdout.take() {
-        pipe_lines(out, tx.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        pipe_lines(err, tx.clone());
-    }
+    let stdout_handle = child.stdout.take().map(|out| pipe_lines(out, tx.clone()));
+    let stderr_handle = child.stderr.take().map(|err| pipe_lines(err, tx.clone()));
     drop(tx);
+    let mut cancelled = false;
     loop {
         if job.cancel.load(Ordering::Relaxed) {
             job.request_cancel();
-            let _ = child.wait();
-            *job.child_pid.lock() = None;
-            return Err("Cancelled".into());
+            cancelled = true;
+            break;
         }
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(line) => on_event(Some(&line)),
@@ -362,8 +373,19 @@ fn run_cli(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait();
     *job.child_pid.lock() = None;
+    drop(rx);
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    if cancelled {
+        return Err("Cancelled".into());
+    }
+    let status = status.map_err(|e| e.to_string())?;
     Ok(status.success())
 }
 
@@ -387,12 +409,22 @@ pub fn run_inference<F>(
 where
     F: Fn(f32, &str) + Send + Sync,
 {
-    let backend = if cfg!(windows) && free_vram_mb.is_some() {
+    let (sidon_chunk_sec, sidon_force_cpu) = if preset == Preset::Rescue {
+        choose_sidon_chunk_sec(free_vram_mb)
+    } else {
+        (25.0, false)
+    };
+    let initial_gpu_backend = if cfg!(windows) && free_vram_mb.is_some() {
         "vulkan"
     } else if cfg!(target_os = "macos") {
         "metal"
     } else {
         "cpu"
+    };
+    let (backend, forced_cpu) = if sidon_force_cpu && initial_gpu_backend != "cpu" {
+        ("cpu", true)
+    } else {
+        (initial_gpu_backend, false)
     };
     let reuse_chunk_sec = choose_reuse_chunk_sec(free_vram_mb);
     let mut args = vec![
@@ -421,30 +453,44 @@ where
             "audio_chunk_overlap_sec=0.5".into(),
         ]);
     }
-    if preset == Preset::Rescue && duration_sec > 25.0 {
-        let (samples, rate, _) = dsp::read_wav_f32(input_wav)?;
-        let chunk_len = (25.0 * rate as f64) as usize;
-        let overlap = (2.0 * rate as f64) as usize;
+    if preset == Preset::Rescue && duration_sec > sidon_chunk_sec {
+        let (total_frames, rate, _) = dsp::wav_info(input_wav)?;
+        if total_frames == 0 {
+            return Err("Input WAV is empty".into());
+        }
+        let chunk_len = (sidon_chunk_sec * rate as f64).round().max(1.0) as usize;
+        let overlap = ((2.0 * rate as f64).round() as usize).min(chunk_len / 2).max(1);
         let hop = chunk_len.saturating_sub(overlap).max(1);
         let temp_guard = TempDirGuard(
             std::env::temp_dir().join(format!("audio-polish-{}", uuid::Uuid::new_v4())),
         );
         std::fs::create_dir_all(&temp_guard.0).map_err(|e| e.to_string())?;
-        let total = ((samples.len().saturating_sub(1)) / hop + 1).max(1);
-        let mut chunks = Vec::new();
+        let total = ((total_frames.saturating_sub(1)) / hop + 1).max(1);
+
+        let out_spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(output_wav, out_spec).map_err(|e| e.to_string())?;
+        let mut adder = dsp::IncrementalOverlapAdder::new(hop, overlap, total_frames);
+
         let mut start = 0usize;
         let mut index = 0usize;
-        let mut used_fallback = false;
+        let mut used_fallback = forced_cpu;
         let mut overall_max = 0.0_f32;
-        while start < samples.len() {
+        while start < total_frames {
             if job.cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            let end = (start + chunk_len).min(samples.len());
+            let end = (start + chunk_len).min(total_frames);
+            let is_last = end == total_frames;
             let chunk_dur = (end - start) as f64 / rate.max(1) as f64;
+            let (in_samples, _, _) = dsp::read_wav_range_f32(input_wav, start, end - start)?;
             let in_chunk = temp_guard.0.join(format!("in_{index}.wav"));
             let out_chunk = temp_guard.0.join(format!("out_{index}.wav"));
-            dsp::write_wav_f32(&in_chunk, &samples[start..end], rate, 1)?;
+            dsp::write_wav_f32(&in_chunk, &in_samples, rate, 1)?;
             let mut chunk_args = args.clone();
             if used_fallback {
                 if let Some(i) = chunk_args.iter().position(|x| x == "--backend") {
@@ -475,15 +521,21 @@ where
             })
             .unwrap_or(false);
             if job.cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&in_chunk);
+                let _ = std::fs::remove_file(&out_chunk);
                 return Err("Cancelled".into());
             }
+            let mut out_samples: Option<Vec<f32>> = None;
             if ok {
-                if let Ok((out, _, _)) = dsp::read_wav_f32(&out_chunk) {
-                    if dsp::validate_output_samples(&samples[start..end], &out).is_err() {
-                        ok = false;
+                match dsp::read_wav_f32(&out_chunk) {
+                    Ok((out, _, _)) => {
+                        if dsp::validate_output_samples(&in_samples, &out).is_ok() {
+                            out_samples = Some(out);
+                        } else {
+                            ok = false;
+                        }
                     }
-                } else {
-                    ok = false;
+                    Err(_) => ok = false,
                 }
             }
             if !ok && !job.cancel.load(Ordering::Relaxed) && !used_fallback && backend != "cpu" {
@@ -505,20 +557,38 @@ where
                     }
                 })
                 .unwrap_or(false);
+                if ok {
+                    match dsp::read_wav_f32(&out_chunk) {
+                        Ok((out, _, _)) => {
+                            if dsp::validate_output_samples(&in_samples, &out).is_ok() {
+                                out_samples = Some(out);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        Err(_) => ok = false,
+                    }
+                }
             }
+            // Immediately reclaim chunk temp files so disk stays bounded (~10 MB even on 2-hour podcasts)
+            let _ = std::fs::remove_file(&in_chunk);
+            let _ = std::fs::remove_file(&out_chunk);
+
             if job.cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            if !ok {
-                return Err("Inference failed".into());
-            }
-            let (out, _, _) = dsp::read_wav_f32(&out_chunk)?;
-            chunks.push(out);
+            let out = match (ok, out_samples) {
+                (true, Some(samples)) => samples,
+                _ => return Err("Inference failed".into()),
+            };
+            adder.push_chunk(&out, is_last, |s| {
+                writer.write_sample(s).map_err(|e| e.to_string())
+            })?;
             index += 1;
             let done_p = (index as f32 / total as f32).min(1.0);
             overall_max = overall_max.max(done_p);
             on_progress(overall_max, "sidon chunk complete");
-            if end == samples.len() {
+            if is_last {
                 break;
             }
             start += hop;
@@ -526,8 +596,7 @@ where
         if job.cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        let merged = dsp::overlap_add_chunks(&chunks, hop, overlap, samples.len());
-        dsp::write_wav_f32(output_wav, &merged, rate, 1)?;
+        writer.finalize().map_err(|e| e.to_string())?;
         return Ok(InferenceOutcome {
             backend_used: if used_fallback {
                 "cpu".into()
@@ -538,7 +607,7 @@ where
         });
     }
 
-    let mut used_fallback = false;
+    let mut used_fallback = forced_cpu;
     let mut tracker =
         ProgressTracker::new(preset, duration_sec, backend != "cpu", reuse_chunk_sec);
     let mut last_sent = -1.0_f32;
@@ -554,13 +623,7 @@ where
     })
     .unwrap_or(false);
     if ok {
-        if let Ok((i, _, _)) = dsp::read_wav_f32(input_wav) {
-            if let Ok((o, _, _)) = dsp::read_wav_f32(output_wav) {
-                ok = dsp::validate_output_samples(&i, &o).is_ok();
-            }
-        } else {
-            ok = false;
-        }
+        ok = dsp::validate_output_wav(input_wav, output_wav).is_ok();
     }
     if !ok && !job.cancel.load(Ordering::Relaxed) && backend != "cpu" {
         let mut cpu = args.clone();
@@ -580,6 +643,9 @@ where
             }
         })
         .unwrap_or(false);
+        if ok {
+            ok = dsp::validate_output_wav(input_wav, output_wav).is_ok();
+        }
         used_fallback = true;
     }
     if job.cancel.load(Ordering::Relaxed) {
@@ -607,6 +673,14 @@ mod tests {
         assert_eq!(choose_reuse_chunk_sec(None), 4.0);
         assert_eq!(choose_reuse_chunk_sec(Some(2199)), 2.0);
         assert_eq!(choose_reuse_chunk_sec(Some(3000)), 3.0);
+    }
+    #[test]
+    fn sidon_vram_chunk_scaling() {
+        assert_eq!(choose_sidon_chunk_sec(Some(1200)), (25.0, true));
+        assert_eq!(choose_sidon_chunk_sec(Some(2400)), (12.0, false));
+        assert_eq!(choose_sidon_chunk_sec(Some(4200)), (18.0, false));
+        assert_eq!(choose_sidon_chunk_sec(Some(6000)), (25.0, false));
+        assert_eq!(choose_sidon_chunk_sec(None), (25.0, false));
     }
     #[test]
     fn noisy_json() {

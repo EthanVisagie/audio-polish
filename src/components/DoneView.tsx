@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Copy, GripVertical, Loader2 } from "lucide-react";
 import { fmt } from "./WorkspaceView";
 import { MOD } from "../lib/platform";
+import { useDragThreshold } from "../lib/useDragThreshold";
 import type { CleanResult } from "../types";
 
 interface Props {
@@ -17,11 +18,11 @@ interface Props {
   onAnother: () => void;
 }
 
-const fmtElapsed = (s: number) =>
+export const fmtElapsed = (s: number) =>
   s < 10 ? `${s.toFixed(1)}s` : s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
 
 /** Faint cleaned-waveform watermark that draws itself across the file card, left → right. */
-function CardWave({ data }: { data: number[] }) {
+export function CardWave({ data }: { data: number[] }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const c = ref.current;
@@ -71,7 +72,6 @@ export default function DoneView({
   onAnother,
 }: Props) {
   const [note, setNote] = useState<string | null>(null);
-  const draggedRef = useRef(false);
   const noteTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(noteTimer.current), []);
   const flash = (s: string) => {
@@ -80,30 +80,7 @@ export default function DoneView({
     noteTimer.current = window.setTimeout(() => setNote(null), 1600);
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const startX = e.clientX;
-    const startY = e.clientY;
-    draggedRef.current = false;
-
-    const cleanup = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", cleanup);
-      window.removeEventListener("blur", cleanup);
-    };
-
-    const onMove = (ev: MouseEvent) => {
-      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 5) {
-        draggedRef.current = true;
-        cleanup();
-        onStartDrag();
-      }
-    };
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", cleanup);
-    window.addEventListener("blur", cleanup);
-  };
+  const { onMouseDown: handleMouseDown, consumeDrag } = useDragThreshold(onStartDrag);
 
   const secs = Math.max(0, result.elapsed_ms / 1000);
   const rt = secs > 0.05 ? result.duration_sec / secs : 0;
@@ -130,10 +107,7 @@ export default function DoneView({
         title="Drag out, or click to reveal"
         onMouseDown={handleMouseDown}
         onClick={() => {
-          if (draggedRef.current) {
-            draggedRef.current = false;
-            return;
-          }
+          if (consumeDrag()) return;
           onReveal();
           flash("Revealed in folder");
         }}
