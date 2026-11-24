@@ -1,0 +1,14 @@
+# Build artifacts
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Local Day-1 spike binaries, models, and test media
+spike/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+.vscode/

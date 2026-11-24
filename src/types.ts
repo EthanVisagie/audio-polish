@@ -1,0 +1,86 @@
+export type Preset = "isolate" | "enhance" | "rescue";
+export type RoomTone = "natural" | "balanced" | "full";
+export type ListenMode = "original" | "cleaned" | "noise";
+export type OutputLocationMode = "next_to_source" | "cleaned_subfolder";
+
+export interface ExportSettings {
+  output_location: OutputLocationMode;
+  auto_level: boolean;
+  dual_track: boolean;
+  wav_only: boolean;
+  models_dir: string;
+}
+
+export interface MediaInfo {
+  path: string;
+  file_name: string;
+  extension: string;
+  is_video: boolean;
+  video_codec: string | null;
+  duration_sec: number;
+  sample_rate: number;
+  channels: number;
+  waveform_orig: number[];
+  first_speech_sec: number;
+}
+
+export interface PreviewResult {
+  preset: Preset;
+  start_sec: number;
+  duration_sec: number;
+  waveform_clean: number[];
+  waveform_noise: number[];
+  lag_samples: number;
+  gain_match_db: number;
+  backend_used: string;
+  used_cpu_fallback: boolean;
+}
+
+export interface CleanResult {
+  output_path: string;
+  file_name: string;
+  extension: string;
+  duration_sec: number;
+  preset: Preset;
+  backend_used: string;
+  elapsed_ms: number;
+  waveform_clean: number[];
+}
+
+export interface ModelStatus {
+  preset: Preset;
+  display_name: string;
+  installed: boolean;
+  size_mb: number;
+  path: string | null;
+  downloading: boolean;
+  progress: number;
+}
+
+export interface HardwareStatus {
+  gpu_name: string | null;
+  free_vram_mb: number | null;
+  backend: string;
+  audiocpp_available: boolean;
+  ffmpeg_available: boolean;
+}
+
+export interface PlaybackState {
+  playing: boolean;
+  position_sec: number;
+  mode: ListenMode;
+  room_tone: RoomTone;
+}
+
+export interface CleanProgressEvent {
+  progress: number;
+  stage: string;
+  eta_sec: number | null;
+}
+
+export interface ModelDownloadProgressEvent {
+  preset: Preset;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress: number;
+}

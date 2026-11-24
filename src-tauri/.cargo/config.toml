@@ -1,0 +1,4 @@
+[env]
+# MSVC link.exe interprets the LINK environment variable as extra linker arguments;
+# clearing it avoids LNK1181 if the host shell sets LINK to a path containing spaces.
+LINK = { value = "", force = true }
