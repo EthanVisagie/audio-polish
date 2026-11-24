@@ -1,17 +1,21 @@
 use crate::engine::ActiveJobHandle;
 use crate::media::{self, ProbedMedia};
 use crate::playback::AudioPlayer;
-use crate::types::{ExportSettings, MediaInfo, Preset, PreviewResult, QueueProbeEvent};
+use crate::types::{
+    ExportSettings, HardwareStatus, MediaInfo, Preset, PreviewResult, QueueProbeEvent,
+};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 
 const MAX_PROBE_WORKERS: usize = 3;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_CUDA_DIR_AGE: Duration = Duration::from_secs(60 * 60);
+const HARDWARE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreviewCacheKey {
@@ -239,6 +243,32 @@ impl ProbePool {
     }
 }
 
+fn cleanup_stale_cuda_dirs_in(bin_dir: &Path, max_age: Duration) {
+    let now = SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("cuda.staging.") && !name_str.starts_with("cuda.bak.") {
+            continue;
+        }
+        let stale = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mod_time| now.duration_since(mod_time).ok())
+            .map_or(false, |age| age > max_age);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn cleanup_stale_temp_dirs(current_session_dir: &Path) {
     let now = SystemTime::now();
     let is_stale = |path: &Path| -> bool {
@@ -277,6 +307,90 @@ fn cleanup_stale_temp_dirs(current_session_dir: &Path) {
             }
         }
     }
+    if let Some(cuda_bin_parent) = crate::models::cuda_install_dir()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    {
+        cleanup_stale_cuda_dirs_in(&cuda_bin_parent, STALE_CUDA_DIR_AGE);
+    }
+}
+
+#[derive(Default)]
+struct InferenceCudaGate {
+    active_inferences: usize,
+    cuda_op_in_flight: bool,
+}
+
+/// Shared synchronization gate preventing CUDA install/remove from racing with active inference,
+/// while holding the optional cancellation token for an in-flight CUDA install.
+pub struct InferenceCudaController {
+    gate: Mutex<InferenceCudaGate>,
+    cuda_install_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl InferenceCudaController {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(InferenceCudaGate::default()),
+            cuda_install_cancel: Mutex::new(None),
+        })
+    }
+
+    pub fn try_begin_inference(self: &Arc<Self>) -> Result<InferenceGuard, String> {
+        let mut gate = self.gate.lock();
+        if gate.cuda_op_in_flight {
+            return Err("NVIDIA CUDA update is in progress — please wait".into());
+        }
+        gate.active_inferences += 1;
+        Ok(InferenceGuard(Arc::clone(self)))
+    }
+
+    pub fn try_begin_cuda_op(
+        self: &Arc<Self>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<CudaOpGuard, String> {
+        let mut gate = self.gate.lock();
+        if gate.cuda_op_in_flight {
+            return Err("CUDA operation is already in progress".into());
+        }
+        if gate.active_inferences > 0 {
+            return Err(
+                "Wait for active audio processing to finish before changing NVIDIA CUDA".into(),
+            );
+        }
+        gate.cuda_op_in_flight = true;
+        drop(gate);
+        *self.cuda_install_cancel.lock() = cancel;
+        Ok(CudaOpGuard(Arc::clone(self)))
+    }
+
+    pub fn cancel_cuda_install(&self) {
+        if let Some(cancel) = self.cuda_install_cancel.lock().as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// RAII guard tracking an active preview/clean inference so CUDA install/remove cannot race with it.
+pub struct InferenceGuard(Arc<InferenceCudaController>);
+impl Drop for InferenceGuard {
+    fn drop(&mut self) {
+        let mut gate = self.0.gate.lock();
+        gate.active_inferences = gate.active_inferences.saturating_sub(1);
+    }
+}
+
+/// RAII guard tracking an in-flight CUDA install/remove so inference cannot start while binaries are being swapped.
+pub struct CudaOpGuard(Arc<InferenceCudaController>);
+impl Drop for CudaOpGuard {
+    fn drop(&mut self) {
+        {
+            let mut gate = self.0.gate.lock();
+            gate.cuda_op_in_flight = false;
+        }
+        *self.0.cuda_install_cancel.lock() = None;
+    }
 }
 
 pub struct AppState {
@@ -295,6 +409,8 @@ pub struct AppState {
     pub probe_pool: Arc<ProbePool>,
     pub player: Arc<AudioPlayer>,
     pub diagnostics: Mutex<VecDeque<String>>,
+    pub hardware_cache: Mutex<Option<(Instant, HardwareStatus)>>,
+    pub inference_cuda: Arc<InferenceCudaController>,
 }
 
 impl AppState {
@@ -304,7 +420,7 @@ impl AppState {
             .join(format!("session-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&temp_dir);
 
-        // Reap orphaned temp directories (>24h old) from prior crashes without blocking startup.
+        // Reap orphaned temp directories (>24h old) and stale CUDA staging dirs (>1h old) from prior crashes without blocking startup.
         let current_for_cleanup = temp_dir.clone();
         let _ = std::thread::Builder::new()
             .name("audiopolish-temp-cleanup".into())
@@ -329,7 +445,46 @@ impl AppState {
             probe_pool: ProbePool::new(),
             player: Arc::new(AudioPlayer::new()),
             diagnostics: Mutex::new(VecDeque::with_capacity(64)),
+            hardware_cache: Mutex::new(None),
+            inference_cuda: InferenceCudaController::new(),
         }
+    }
+
+    pub fn try_begin_inference(&self) -> Result<InferenceGuard, String> {
+        self.inference_cuda.try_begin_inference()
+    }
+
+    pub fn try_begin_cuda_op(
+        &self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<CudaOpGuard, String> {
+        self.inference_cuda.try_begin_cuda_op(cancel)
+    }
+
+    pub fn cancel_cuda_install(&self) {
+        self.inference_cuda.cancel_cuda_install();
+    }
+
+    pub fn get_hardware_status(&self) -> HardwareStatus {
+        {
+            let guard = self.hardware_cache.lock();
+            if let Some((cached_at, cached)) = guard.as_ref() {
+                if cached_at.elapsed() < HARDWARE_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        self.refresh_hardware_status()
+    }
+
+    pub fn refresh_hardware_status(&self) -> HardwareStatus {
+        let detected = crate::engine::detect_hardware();
+        *self.hardware_cache.lock() = Some((Instant::now(), detected.clone()));
+        detected
+    }
+
+    pub fn invalidate_hardware_cache(&self) {
+        *self.hardware_cache.lock() = None;
     }
 
     pub fn next_media_gen(&self) -> u64 {
@@ -420,6 +575,7 @@ impl AppState {
 
     pub fn cleanup_temp(&self) {
         self.cancel_all_jobs();
+        self.cancel_cuda_install();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
@@ -502,5 +658,51 @@ mod tests {
         assert!(cache.get(&k1).is_none());
         assert!(cache.get(&k2).is_some());
         assert!(cache.get(&k3).is_some());
+    }
+
+    #[test]
+    fn inference_and_cuda_guards_enforce_mutual_exclusion() {
+        let gate = InferenceCudaController::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Active inference blocks CUDA op until dropped
+        let g1 = gate.try_begin_inference().unwrap();
+        let g2 = gate.try_begin_inference().unwrap();
+        assert!(gate.try_begin_cuda_op(Some(Arc::clone(&cancel))).is_err());
+        drop(g1);
+        assert!(gate.try_begin_cuda_op(Some(Arc::clone(&cancel))).is_err());
+        drop(g2);
+
+        // Active CUDA op blocks inference and duplicate CUDA ops, and wires cancel handle
+        let cg = gate.try_begin_cuda_op(Some(Arc::clone(&cancel))).unwrap();
+        assert!(gate.try_begin_inference().is_err());
+        assert!(gate.try_begin_cuda_op(None).is_err());
+        assert!(!cancel.load(Ordering::SeqCst));
+        gate.cancel_cuda_install();
+        assert!(cancel.load(Ordering::SeqCst));
+        drop(cg);
+
+        // Both work again cleanly after drop
+        assert!(gate.try_begin_inference().is_ok());
+    }
+
+    #[test]
+    fn cleanup_stale_cuda_dirs_removes_staging_and_bak_only() {
+        let root = std::env::temp_dir().join(format!("ap_cuda_clean_{}", uuid::Uuid::new_v4()));
+        let live = root.join("cuda");
+        let staging = root.join("cuda.staging.123");
+        let bak = root.join("cuda.bak.456");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bak).unwrap();
+
+        // With Duration::ZERO, newly created staging/bak dirs are older than 0ns and removed; live `cuda` stays
+        std::thread::sleep(Duration::from_millis(10));
+        cleanup_stale_cuda_dirs_in(&root, Duration::ZERO);
+        assert!(live.is_dir());
+        assert!(!staging.exists());
+        assert!(!bak.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

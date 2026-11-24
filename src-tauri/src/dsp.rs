@@ -165,11 +165,20 @@ pub fn compute_peaks_from_wav(
 }
 
 /// Validate an inference output WAV against its input WAV using bounded 64k-frame streaming blocks (~256 KB RAM).
+/// Checks sample rate match, finite samples, sane duration/frame count within model pad/trim tolerance,
+/// and non-silent output for non-silent input.
 pub fn validate_output_wav(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    let (in_frames, in_sr, _) = wav_info(input_path)?;
     let mut out_reader = hound::WavReader::open(output_path).map_err(|e| e.to_string())?;
     let out_spec = out_reader.spec();
     if out_spec.channels == 0 {
         return Err("Inference output WAV has no channels".into());
+    }
+    if out_spec.sample_rate != in_sr {
+        return Err(format!(
+            "Inference output sample rate mismatch: expected {} Hz, got {} Hz",
+            in_sr, out_spec.sample_rate
+        ));
     }
     let mut buf = Vec::with_capacity(STREAM_BLOCK_FRAMES);
     let mut out_frames = 0usize;
@@ -192,6 +201,16 @@ pub fn validate_output_wav(input_path: &Path, output_path: &Path) -> Result<(), 
     }
     if out_frames == 0 {
         return Err("Inference output is empty".into());
+    }
+    if in_frames > 0 {
+        let allowed_diff = (in_frames / 20)
+            .max((in_sr as usize) / 10)
+            .min(in_frames / 3);
+        if out_frames.abs_diff(in_frames) > allowed_diff {
+            return Err(format!(
+                "Inference output length mismatch: expected ~{in_frames} frames, got {out_frames} frames"
+            ));
+        }
     }
     if out_peak >= 1e-6 {
         return Ok(());
@@ -225,6 +244,88 @@ pub fn write_wav_f32(
     let mut writer = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
     for &sample in samples {
         writer.write_sample(sample).map_err(|e| e.to_string())?;
+    }
+    writer.finalize().map_err(|e| e.to_string())
+}
+
+/// Write `src_wav` to `dst_wav` as mono float32 WAV with exact `expected_frames` length
+/// (streaming in 64k-frame blocks so memory stays bounded even on multi-hour files).
+/// Trims excess frames or zero-pads missing frames from resampler boundary rounding,
+/// honoring optional `cancel` per block and before finalization.
+pub fn match_wav_frame_count(
+    src_wav: &Path,
+    dst_wav: &Path,
+    expected_frames: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let is_cancelled = || cancel.map_or(false, |c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    let mut reader = hound::WavReader::open(src_wav).map_err(|e| e.to_string())?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err("WAV has no channels".into());
+    }
+    let src_frames = reader.duration() as usize;
+    if src_frames == expected_frames
+        && spec.channels == 1
+        && spec.sample_format == hound::SampleFormat::Float
+        && spec.bits_per_sample == 32
+    {
+        drop(reader);
+        if is_cancelled() {
+            return Err("Cancelled".into());
+        }
+        if crate::media::replace_file_atomic(src_wav, dst_wav).is_ok() {
+            return Ok(());
+        }
+        std::fs::copy(src_wav, dst_wav).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(src_wav);
+        return Ok(());
+    }
+
+    let out_spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: spec.sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(dst_wav, out_spec).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(STREAM_BLOCK_FRAMES);
+    let mut written = 0usize;
+    while written < expected_frames {
+        if is_cancelled() {
+            drop(writer);
+            let _ = std::fs::remove_file(dst_wav);
+            return Err("Cancelled".into());
+        }
+        let want = (expected_frames - written).min(STREAM_BLOCK_FRAMES);
+        let n = read_mono_frames_from_reader(&mut reader, want, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &s in &buf {
+            writer.write_sample(s).map_err(|e| e.to_string())?;
+        }
+        written += n;
+    }
+    while written < expected_frames {
+        if is_cancelled() {
+            drop(writer);
+            let _ = std::fs::remove_file(dst_wav);
+            return Err("Cancelled".into());
+        }
+        let pad_block = (expected_frames - written).min(STREAM_BLOCK_FRAMES);
+        for _ in 0..pad_block {
+            writer.write_sample(0.0_f32).map_err(|e| e.to_string())?;
+        }
+        written += pad_block;
+    }
+    if is_cancelled() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst_wav);
+        return Err("Cancelled".into());
     }
     writer.finalize().map_err(|e| e.to_string())
 }
@@ -1280,10 +1381,49 @@ mod tests {
         // Silent input + silent output is allowed
         assert!(validate_output_wav(&p_silent, &p_silent).is_ok());
 
+        // Wrong sample rate is rejected
+        let p_wrong_sr = temp_wav("val_wrong_sr");
+        write_wav_f32(&p_wrong_sr, &active, 32_000, 1).unwrap();
+        assert!(validate_output_wav(&p_in, &p_wrong_sr).is_err());
+
+        // Severely truncated (half-length) output is rejected
+        let p_trunc = temp_wav("val_trunc");
+        write_wav_f32(&p_trunc, &active[..35_000], 48_000, 1).unwrap();
+        assert!(validate_output_wav(&p_in, &p_trunc).is_err());
+
+        // Slight model framing pad/trim (within 100ms / 4800 frames) is accepted
+        let p_slight_trim = temp_wav("val_slight_trim");
+        write_wav_f32(&p_slight_trim, &active[..69_000], 48_000, 1).unwrap();
+        assert!(validate_output_wav(&p_in, &p_slight_trim).is_ok());
+
         let _ = std::fs::remove_file(&p_in);
         let _ = std::fs::remove_file(&p_ok);
         let _ = std::fs::remove_file(&p_nan);
         let _ = std::fs::remove_file(&p_silent);
+        let _ = std::fs::remove_file(&p_wrong_sr);
+        let _ = std::fs::remove_file(&p_trunc);
+        let _ = std::fs::remove_file(&p_slight_trim);
+    }
+
+    #[test]
+    fn match_wav_frame_count_respects_cancellation_and_pads_or_trims() {
+        let p_src = temp_wav("match_src");
+        let p_dst = temp_wav("match_dst");
+        let samples: Vec<f32> = (0..10_000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+        write_wav_f32(&p_src, &samples, 48_000, 1).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        assert!(match_wav_frame_count(&p_src, &p_dst, 12_000, Some(&cancel)).is_err());
+        assert!(!p_dst.exists());
+
+        cancel.store(false, Ordering::Relaxed);
+        match_wav_frame_count(&p_src, &p_dst, 12_000, Some(&cancel)).unwrap();
+        let (padded, sr, ch) = read_wav_f32(&p_dst).unwrap();
+        assert_eq!((padded.len(), sr, ch), (12_000, 48_000, 1));
+        assert_eq!(padded[11_999], 0.0);
+
+        let _ = std::fs::remove_file(&p_src);
+        let _ = std::fs::remove_file(&p_dst);
     }
 
     #[test]

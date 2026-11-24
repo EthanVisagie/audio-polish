@@ -130,6 +130,10 @@ pub struct HardwareStatus {
     pub backend: String,
     pub audiocpp_available: bool,
     pub ffmpeg_available: bool,
+    pub nvidia_detected: bool,
+    pub cuda_installed: bool,
+    pub cuda_active: bool,
+    pub cuda_removable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +189,14 @@ pub struct PreviewProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDownloadProgressEvent {
     pub preset: Preset,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CudaDownloadProgressEvent {
+    pub stage: String,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub progress: f32,

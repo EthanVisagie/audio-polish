@@ -87,6 +87,9 @@ export default function App() {
   const [settings, setSettings] = useState<ExportSettings | null>(null);
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
+  const [cudaBusy, setCudaBusy] = useState(false);
+  const [cudaStage, setCudaStage] = useState<string | null>(null);
+  const [cudaProgress, setCudaProgress] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -120,6 +123,9 @@ export default function App() {
   const cancelled = useRef(false);
   const cleaningRef = useRef(false);
   cleaningRef.current = cleaning;
+  const cudaBusyRef = useRef(false);
+  cudaBusyRef.current = cudaBusy;
+  const cudaOpActiveRef = useRef(false);
   const cleanJobSeqRef = useRef(0);
   const activeCleanJobIdRef = useRef<number | null>(null);
   const playingRef = useRef(false);
@@ -250,6 +256,12 @@ export default function App() {
       api.onModelDownloadProgress((e) =>
         setModels((ms) => ms.map((m) => (m.preset === e.preset ? { ...m, downloading: true, progress: e.progress } : m))),
       ),
+      api.onCudaDownloadProgress((e) => {
+        if (!cudaOpActiveRef.current) return;
+        setCudaBusy(true);
+        setCudaStage(e.stage);
+        setCudaProgress(Math.max(0, Math.min(1, e.progress)));
+      }),
       api.onPlaybackPosition((e) => {
         setPosition(e.position_sec);
         setPlaying(e.playing);
@@ -501,9 +513,10 @@ export default function App() {
   useEffect(() => {
     if (batchRunRef.current || switching) return;
     if (!media || view !== "workspace") return;
-    const seq = ++previewSeq.current;
     const cacheKey = previewCacheKey(media.path, media.duration_sec, preset, bracketStart, loopSec);
     const likelyCached = cachedKeysRef.current.has(cacheKey);
+    if (cudaBusy && !likelyCached) return;
+    const seq = ++previewSeq.current;
     const presetChanged = prevPresetRef.current !== preset;
     prevPresetRef.current = preset;
 
@@ -570,7 +583,7 @@ export default function App() {
       window.clearTimeout(spinnerTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [media, preset, bracketStart, loopSec, view, switching]);
+  }, [media, preset, bracketStart, loopSec, view, switching, cudaBusy]);
 
   const cachedPresets = useMemo<Preset[]>(() => {
     void cacheVer;
@@ -787,8 +800,60 @@ export default function App() {
     }
   };
 
+  const installCuda = async () => {
+    if (cudaBusy || cleaning || previewLoading) return;
+    cudaOpActiveRef.current = true;
+    setCudaBusy(true);
+    setCudaStage("downloading");
+    setCudaProgress(0);
+    try {
+      const hw = await api.installCudaAccelerator();
+      setHardware(hw);
+      showToast(hw.cuda_active ? "NVIDIA CUDA enabled" : "NVIDIA CUDA installed", 3000);
+    } catch (e) {
+      if (friendlyError(e) === "Download cancelled") {
+        showToast("NVIDIA CUDA install cancelled", 2500);
+      } else {
+        showError(e);
+      }
+    } finally {
+      cudaOpActiveRef.current = false;
+      setCudaBusy(false);
+      setCudaStage(null);
+      setCudaProgress(0);
+    }
+  };
+
+  const cancelCuda = () => {
+    api.cancelCudaInstall().catch(() => {});
+  };
+
+  const removeCuda = async () => {
+    if (cudaBusy || cleaning || previewLoading) return;
+    cudaOpActiveRef.current = true;
+    setCudaBusy(true);
+    setCudaStage("removing");
+    setCudaProgress(0);
+    try {
+      const hw = await api.removeCudaAccelerator();
+      setHardware(hw);
+      showToast("NVIDIA CUDA removed", 3000);
+    } catch (e) {
+      showError(e);
+    } finally {
+      cudaOpActiveRef.current = false;
+      setCudaBusy(false);
+      setCudaStage(null);
+      setCudaProgress(0);
+    }
+  };
+
   const clean = async () => {
     if (!media || !settings || cleaning) return;
+    if (cudaBusyRef.current) {
+      showToast("Wait for NVIDIA CUDA update to finish", 3000);
+      return;
+    }
     const m = models.find((x) => x.preset === preset);
     if (m && !m.installed) {
       showError("Download this model first");
@@ -840,6 +905,10 @@ export default function App() {
 
   const cleanAll = async (opts?: { onlyIds?: string[]; mergeLastRun?: boolean }) => {
     if (!settings || batchRunRef.current) return;
+    if (cudaBusyRef.current) {
+      showToast("Wait for NVIDIA CUDA update to finish", 3000);
+      return;
+    }
     const onlySet = opts?.onlyIds ? new Set(opts.onlyIds) : null;
     const todo = pendingItems(queueRef.current.items).filter((i) => !onlySet || onlySet.has(i.id));
     if (todo.length === 0) {
@@ -1524,8 +1593,16 @@ export default function App() {
           settings={settings}
           models={models}
           hardware={hardware}
+          cudaBusy={cudaBusy}
+          cudaStage={cudaStage}
+          cudaProgress={cudaProgress}
+          cleaning={cleaning}
+          previewLoading={previewLoading}
           onChange={changeSettings}
           onDownload={download}
+          onInstallCuda={() => void installCuda()}
+          onCancelCuda={cancelCuda}
+          onRemoveCuda={() => void removeCuda()}
           onDiagnostics={diagnostics}
           onClose={() => setSettingsOpen(false)}
         />

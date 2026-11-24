@@ -882,6 +882,18 @@ button:focus-visible,
   height: 26px;
   font-size: 11px;
 }
+.pop-cuda {
+  position: relative;
+}
+.cuda-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 1.5px;
+  background: #fff;
+  transition: width 0.2s linear;
+  pointer-events: none;
+}
 .pop-model-name {
   flex: 1;
   overflow: hidden;
@@ -911,9 +923,13 @@ button:focus-visible,
   justify-content: center;
   transition: background 0.14s, color 0.14s;
 }
-.mini-btn:hover {
+.mini-btn:hover:not(:disabled) {
   background: #fff;
   color: #000;
+}
+.mini-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .pop-footer {
   display: flex;

@@ -63,6 +63,10 @@ export interface HardwareStatus {
   backend: string;
   audiocpp_available: boolean;
   ffmpeg_available: boolean;
+  nvidia_detected: boolean;
+  cuda_installed: boolean;
+  cuda_active: boolean;
+  cuda_removable: boolean;
 }
 
 export interface PlaybackState {
@@ -111,6 +115,13 @@ export interface PreviewProgressEvent {
 
 export interface ModelDownloadProgressEvent {
   preset: Preset;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress: number;
+}
+
+export interface CudaDownloadProgressEvent {
+  stage: string;
   downloaded_bytes: number;
   total_bytes: number;
   progress: number;

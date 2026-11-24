@@ -29,8 +29,95 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 ];
 pub const RAW_EXTENSIONS: &[&str] = &["braw", "r3d"];
 pub const MAX_SCAN_FILES: usize = 500;
+pub const FASTSTART_MAX_SOURCE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_VISITED_ENTRIES: usize = 25_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AacEncoderChoice {
+    MediaFoundation,
+    AudioToolbox,
+    NativeFast,
+}
+
+/// Parse audio encoder names from `ffmpeg -hide_banner -encoders` output.
+pub fn parse_ffmpeg_audio_encoders(output: &str) -> HashSet<String> {
+    let mut encoders = HashSet::new();
+    let mut in_table = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !in_table {
+            if trimmed.starts_with("------") {
+                in_table = true;
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if flags.starts_with('A') {
+            encoders.insert(name.to_string());
+        }
+    }
+    encoders
+}
+
+fn available_ffmpeg_audio_encoders(exe: &Path) -> HashSet<String> {
+    static ENCODERS: OnceLock<parking_lot::Mutex<Option<(PathBuf, HashSet<String>)>>> =
+        OnceLock::new();
+    let cache = ENCODERS.get_or_init(|| parking_lot::Mutex::new(None));
+    {
+        let guard = cache.lock();
+        if let Some((cached_exe, encoders)) = guard.as_ref() {
+            if cached_exe == exe {
+                return encoders.clone();
+            }
+        }
+    }
+    let Ok(out) = command_hidden(&mut Command::new(exe))
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    let parsed = parse_ffmpeg_audio_encoders(&String::from_utf8_lossy(&out.stdout));
+    if !parsed.is_empty() {
+        *cache.lock() = Some((exe.to_path_buf(), parsed.clone()));
+    }
+    parsed
+}
+
+/// Choose the fastest safe AAC encoder for the current OS based on probed FFmpeg encoders.
+pub fn select_aac_encoder(os: &str, available: &HashSet<String>) -> AacEncoderChoice {
+    match os {
+        "windows" if available.contains("aac_mf") => AacEncoderChoice::MediaFoundation,
+        "macos" if available.contains("aac_at") => AacEncoderChoice::AudioToolbox,
+        _ => AacEncoderChoice::NativeFast,
+    }
+}
+
+/// Return FFmpeg audio codec flags for the chosen AAC encoder (for stream `a:0`).
+pub fn aac_encoder_args(choice: AacEncoderChoice) -> &'static [&'static str] {
+    match choice {
+        AacEncoderChoice::MediaFoundation => &["-c:a:0", "aac_mf", "-b:a:0", "192k"],
+        AacEncoderChoice::AudioToolbox => &["-c:a:0", "aac_at", "-b:a:0", "320k"],
+        AacEncoderChoice::NativeFast => &["-c:a:0", "aac", "-aac_coder", "fast", "-b:a:0", "320k"],
+    }
+}
+
+/// Only apply `-movflags +faststart` to MP4 outputs when the source video is under 150 MB,
+/// avoiding a second full-file write on multi-GB NLE source footage.
+pub fn should_use_faststart(extension: &str, source_size_bytes: Option<u64>) -> bool {
+    extension.eq_ignore_ascii_case("mp4")
+        && source_size_bytes.map_or(true, |sz| sz < FASTSTART_MAX_SOURCE_BYTES)
+}
 
 pub fn path_dedupe_key(p: &str) -> String {
     #[cfg(windows)]
@@ -543,6 +630,133 @@ pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+fn run_ffmpeg_cancellable(
+    c: &mut Command,
+    job: Option<&ActiveJobHandle>,
+) -> Result<(), String> {
+    command_hidden(c)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    if let Some(handle) = job {
+        if handle.cancel.load(AtomicOrdering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        *handle.child_pid.lock() = Some(child.id());
+        let stderr_reader = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+        let mut cancelled = false;
+        let status = loop {
+            if handle.cancel.load(AtomicOrdering::Relaxed) {
+                handle.request_cancel();
+                cancelled = true;
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => break Err(e),
+            }
+        };
+        *handle.child_pid.lock() = None;
+        let stderr_text = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if cancelled {
+            Err("Cancelled".into())
+        } else {
+            match status {
+                Ok(st) if st.success() => Ok(()),
+                Ok(_) => Err(stderr_text),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    } else {
+        c.output().map_err(|e| e.to_string()).and_then(|o| {
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).into_owned())
+            }
+        })
+    }
+}
+
+/// Resample a mono WAV via FFmpeg's linear-phase `soxr` resampler into float32 PCM WAV,
+/// honoring cancellation on `job`.
+pub fn resample_wav_soxr(
+    input_wav: &Path,
+    output_wav: &Path,
+    target_sr: u32,
+    job: Option<&ActiveJobHandle>,
+) -> Result<(), String> {
+    let exe = find_ffmpeg().ok_or("ffmpeg was not found")?;
+    let filter = format!("aresample=resampler=soxr:osr={target_sr}");
+    let mut c = Command::new(exe);
+    c.args(["-v", "error", "-i"])
+        .arg(input_wav)
+        .args(["-vn", "-af", &filter, "-ac", "1", "-c:a", "pcm_f32le", "-y"])
+        .arg(output_wav);
+    run_ffmpeg_cancellable(&mut c, job)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_export_attempt(
+    exe: &Path,
+    source: &Path,
+    cleaned_wav: &Path,
+    probed: &ProbedMedia,
+    settings: &ExportSettings,
+    extension: &str,
+    filter: &str,
+    aac_choice: AacEncoderChoice,
+    use_faststart: bool,
+    tmp: &Path,
+    job: Option<&ActiveJobHandle>,
+) -> Result<(), String> {
+    let mut c = Command::new(exe);
+    c.args(["-i"]).arg(source).args(["-i"]).arg(cleaned_wav);
+    if probed.is_video && !settings.wav_only {
+        c.args([
+            "-c:v",
+            "copy",
+            "-map_metadata",
+            "0",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+        ]);
+        if settings.dual_track {
+            c.args(["-map", "0:a:0"]);
+        }
+        c.args(["-filter:a:0", filter]);
+        if extension == "mp4" {
+            c.args(aac_encoder_args(aac_choice));
+            if use_faststart {
+                c.args(["-movflags", "+faststart"]);
+            }
+        } else if extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref()) {
+            c.args(aac_encoder_args(aac_choice));
+        } else {
+            c.args(["-c:a:0", "pcm_s24le"]);
+        }
+        if settings.dual_track {
+            c.args(["-c:a:1", "copy"]);
+        }
+    } else {
+        c.args(["-map", "1:a", "-af", filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
+    }
+    c.args(["-y"]).arg(tmp);
+    run_ffmpeg_cancellable(&mut c, job)
+}
+
 pub fn export_final_media(
     source: &Path,
     cleaned_wav: &Path,
@@ -564,8 +778,6 @@ pub fn export_final_media(
         extension
     ));
     let exe = find_ffmpeg().ok_or("ffmpeg was not found")?;
-    let mut c = Command::new(exe);
-    c.args(["-i"]).arg(source).args(["-i"]).arg(cleaned_wav);
     let target_lufs = if settings.target_lufs.is_finite() {
         settings.target_lufs.clamp(-30.0, -6.0)
     } else {
@@ -576,93 +788,55 @@ pub fn export_final_media(
     } else {
         "alimiter=limit=-1dB:attack=5:release=50:level=disabled".to_string()
     };
-    if probed.is_video && !settings.wav_only {
-        c.args([
-            "-c:v",
-            "copy",
-            "-map_metadata",
-            "0",
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-        ]);
-        if settings.dual_track {
-            c.args(["-map", "0:a:0"]);
-        }
-        c.args(["-filter:a:0", &filter]);
-        if extension == "mp4" {
-            c.args(["-c:a:0", "aac", "-b:a:0", "320k", "-movflags", "+faststart"]);
-        } else if extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref()) {
-            c.args(["-c:a:0", "aac", "-b:a:0", "320k"]);
-        } else {
-            c.args(["-c:a:0", "pcm_s24le"]);
-        }
-        if settings.dual_track {
-            c.args(["-c:a:1", "copy"]);
-        }
-    } else {
-        c.args(["-map", "1:a", "-af", &filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
-    }
-    command_hidden(&mut c)
-        .args(["-y"])
-        .arg(&tmp)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
 
-    let result = if let Some(handle) = job {
-        if handle.cancel.load(AtomicOrdering::Relaxed) {
-            Err("Cancelled".into())
-        } else {
-            match c.spawn() {
-                Err(e) => Err(e.to_string()),
-                Ok(mut child) => {
-                    *handle.child_pid.lock() = Some(child.id());
-                    let stderr_reader = child.stderr.take().map(|mut err| {
-                        std::thread::spawn(move || {
-                            let mut buf = Vec::new();
-                            let _ = err.read_to_end(&mut buf);
-                            String::from_utf8_lossy(&buf).into_owned()
-                        })
-                    });
-                    let mut cancelled = false;
-                    let status = loop {
-                        if handle.cancel.load(AtomicOrdering::Relaxed) {
-                            handle.request_cancel();
-                            cancelled = true;
-                            break child.wait();
-                        }
-                        match child.try_wait() {
-                            Ok(Some(st)) => break Ok(st),
-                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                            Err(e) => break Err(e),
-                        }
-                    };
-                    *handle.child_pid.lock() = None;
-                    let stderr_text = stderr_reader
-                        .and_then(|h| h.join().ok())
-                        .unwrap_or_default();
-                    if cancelled {
-                        Err("Cancelled".into())
-                    } else {
-                        match status {
-                            Ok(st) if st.success() => Ok(()),
-                            Ok(_) => Err(stderr_text),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    }
-                }
-            }
-        }
+    let uses_aac = probed.is_video
+        && !settings.wav_only
+        && (extension == "mp4"
+            || (extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref())));
+    let source_size = fs::metadata(source).ok().map(|m| m.len());
+    let use_faststart = should_use_faststart(&extension, source_size);
+    let primary_aac = if uses_aac {
+        let encoders = available_ffmpeg_audio_encoders(&exe);
+        select_aac_encoder(std::env::consts::OS, &encoders)
     } else {
-        c.output().map_err(|e| e.to_string()).and_then(|o| {
-            if o.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&o.stderr).into_owned())
-            }
-        })
+        AacEncoderChoice::NativeFast
     };
+
+    let mut result = run_export_attempt(
+        &exe,
+        source,
+        cleaned_wav,
+        probed,
+        settings,
+        &extension,
+        &filter,
+        primary_aac,
+        use_faststart,
+        &tmp,
+        job,
+    );
+
+    let was_cancelled = job.map_or(false, |h| h.cancel.load(AtomicOrdering::Relaxed));
+    if result.is_err()
+        && !was_cancelled
+        && uses_aac
+        && primary_aac != AacEncoderChoice::NativeFast
+    {
+        let _ = fs::remove_file(&tmp);
+        result = run_export_attempt(
+            &exe,
+            source,
+            cleaned_wav,
+            probed,
+            settings,
+            &extension,
+            &filter,
+            AacEncoderChoice::NativeFast,
+            use_faststart,
+            &tmp,
+            job,
+        );
+    }
 
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
@@ -812,5 +986,70 @@ mod tests {
         assert_eq!(p3.file_name().unwrap(), "a_3.wav");
 
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn faststart_threshold_skips_large_mp4_and_non_mp4() {
+        assert!(should_use_faststart("mp4", Some(10 * 1024 * 1024)));
+        assert!(should_use_faststart("MP4", Some(FASTSTART_MAX_SOURCE_BYTES - 1)));
+        assert!(!should_use_faststart("mp4", Some(FASTSTART_MAX_SOURCE_BYTES)));
+        assert!(!should_use_faststart("mp4", Some(2_890 * 1024 * 1024)));
+        assert!(!should_use_faststart("mov", Some(10 * 1024 * 1024)));
+        assert!(!should_use_faststart("wav", Some(1024)));
+    }
+
+    #[test]
+    fn aac_encoder_selection_and_args_match_platform_and_fallback() {
+        let sample_encoders = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ ------
+ V....D libx264              H.264
+ A....D aac                  AAC (Advanced Audio Coding)
+ A....D aac_mf               AAC via MediaFoundation (codec aac)
+ A....D aac_at               aac (AudioToolbox)
+";
+        let parsed = parse_ffmpeg_audio_encoders(sample_encoders);
+        assert!(parsed.contains("aac"));
+        assert!(parsed.contains("aac_mf"));
+        assert!(parsed.contains("aac_at"));
+        assert!(!parsed.contains("libx264"));
+
+        assert_eq!(
+            select_aac_encoder("windows", &parsed),
+            AacEncoderChoice::MediaFoundation
+        );
+        assert_eq!(
+            select_aac_encoder("macos", &parsed),
+            AacEncoderChoice::AudioToolbox
+        );
+        assert_eq!(
+            select_aac_encoder("linux", &parsed),
+            AacEncoderChoice::NativeFast
+        );
+
+        let empty = HashSet::new();
+        assert_eq!(
+            select_aac_encoder("windows", &empty),
+            AacEncoderChoice::NativeFast
+        );
+        assert_eq!(
+            select_aac_encoder("macos", &empty),
+            AacEncoderChoice::NativeFast
+        );
+
+        assert_eq!(
+            aac_encoder_args(AacEncoderChoice::MediaFoundation),
+            &["-c:a:0", "aac_mf", "-b:a:0", "192k"]
+        );
+        assert_eq!(
+            aac_encoder_args(AacEncoderChoice::AudioToolbox),
+            &["-c:a:0", "aac_at", "-b:a:0", "320k"]
+        );
+        assert_eq!(
+            aac_encoder_args(AacEncoderChoice::NativeFast),
+            &["-c:a:0", "aac", "-aac_coder", "fast", "-b:a:0", "320k"]
+        );
     }
 }

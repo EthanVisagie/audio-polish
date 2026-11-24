@@ -6,6 +6,7 @@ import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import type {
   CleanProgressEvent,
   CleanResult,
+  CudaDownloadProgressEvent,
   ExportSettings,
   HardwareStatus,
   MediaInfo,
@@ -31,6 +32,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const getHardwareStatus = () => call<HardwareStatus>("get_hardware_status");
+export const installCudaAccelerator = () => call<HardwareStatus>("install_cuda_accelerator");
+export const cancelCudaInstall = () => call<void>("cancel_cuda_install");
+export const removeCudaAccelerator = () => call<HardwareStatus>("remove_cuda_accelerator");
 export const getModelsStatus = () => call<ModelStatus[]>("get_models_status");
 export const downloadModel = (preset: Preset) => call<ModelStatus>("download_model", { preset });
 export const getSettings = () => call<ExportSettings>("get_settings");
@@ -87,6 +91,8 @@ export const onCleanProgress = (cb: (e: CleanProgressEvent) => void) => on("clea
 export const onPreviewProgress = (cb: (e: PreviewProgressEvent) => void) => on("preview-progress", cb);
 export const onModelDownloadProgress = (cb: (e: ModelDownloadProgressEvent) => void) =>
   on("model-download-progress", cb);
+export const onCudaDownloadProgress = (cb: (e: CudaDownloadProgressEvent) => void) =>
+  on("cuda-download-progress", cb);
 export const onPlaybackPosition = (cb: (e: { position_sec: number; playing: boolean }) => void) =>
   on("playback-position", cb);
 export const onQueueProbe = (cb: (e: QueueProbeEvent) => void) => on("queue-probe", cb);

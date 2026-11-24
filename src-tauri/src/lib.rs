@@ -8,9 +8,9 @@ pub mod types;
 
 use crate::state::{AppState, CachedPreview, LoadedMediaSession, PreviewCacheKey};
 use crate::types::{
-    CleanProgressEvent, CleanResult, ExportSettings, HardwareStatus, ListenMode, MediaInfo,
-    ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset, PreviewProgressEvent,
-    PreviewResult, ScanResult,
+    CleanProgressEvent, CleanResult, CudaDownloadProgressEvent, ExportSettings, HardwareStatus,
+    ListenMode, MediaInfo, ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset,
+    PreviewProgressEvent, PreviewResult, ScanResult,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -28,8 +28,63 @@ impl Drop for TempFileGuard {
 }
 
 #[tauri::command]
-async fn get_hardware_status() -> Result<HardwareStatus, String> {
-    tokio::task::spawn_blocking(engine::detect_hardware)
+async fn get_hardware_status(state: State<'_, Arc<AppState>>) -> Result<HardwareStatus, String> {
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || st.get_hardware_status())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_cuda_accelerator(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<HardwareStatus, String> {
+    let st = Arc::clone(state.inner());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _op_guard = st.try_begin_cuda_op(Some(Arc::clone(&cancel)))?;
+    let app_cb = app.clone();
+    st.push_log("Installing optional NVIDIA CUDA 12.4 accelerator");
+
+    let dest = models::install_cuda_accelerator(cancel, move |stage, downloaded, total, progress| {
+        let _ = app_cb.emit(
+            "cuda-download-progress",
+            CudaDownloadProgressEvent {
+                stage: stage.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                progress: progress.clamp(0.0, 1.0),
+            },
+        );
+    })
+    .await?;
+
+    st.push_log(format!("Installed NVIDIA CUDA accelerator to {}", dest.display()));
+    let st_hw = Arc::clone(&st);
+    tokio::task::spawn_blocking(move || st_hw.refresh_hardware_status())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_cuda_install(state: State<'_, Arc<AppState>>) {
+    state.cancel_cuda_install();
+    state.push_log("Cancelled NVIDIA CUDA installation");
+}
+
+#[tauri::command]
+async fn remove_cuda_accelerator(
+    state: State<'_, Arc<AppState>>,
+) -> Result<HardwareStatus, String> {
+    let st = Arc::clone(state.inner());
+    let _op_guard = st.try_begin_cuda_op(None)?;
+    tokio::task::spawn_blocking(models::remove_cuda_accelerator)
+        .await
+        .map_err(|e| e.to_string())??;
+
+    st.push_log("Removed NVIDIA CUDA accelerator");
+    let st_hw = Arc::clone(&st);
+    tokio::task::spawn_blocking(move || st_hw.refresh_hardware_status())
         .await
         .map_err(|e| e.to_string())
 }
@@ -283,7 +338,8 @@ async fn render_preview(
             return Ok(cached.result);
         }
 
-        // Cache miss: stop stale playback immediately while the new preview renders
+        // Cache miss: guard against concurrent CUDA install/remove and stop stale playback while rendering
+        let _infer_guard = st.try_begin_inference()?;
         st.player.pause();
 
         let models_dir = PathBuf::from(&st.settings.lock().models_dir);
@@ -309,7 +365,7 @@ async fn render_preview(
         let slice_out = TempFileGuard(st.temp_dir.join(format!("prev_out_{id}.wav")));
         dsp::write_wav_f32(&slice_in.0, &padded_orig, sr, 1)?;
 
-        let hw = engine::detect_hardware();
+        let hw = st.get_hardware_status();
         let app_cb = app.clone();
         let st_cb = Arc::clone(&st);
         let last_permille = std::sync::atomic::AtomicU32::new(0);
@@ -328,7 +384,8 @@ async fn render_preview(
             &slice_in.0,
             &slice_out.0,
             pad_dur,
-            hw.free_vram_mb,
+            Some(session.probed.sample_rate),
+            &hw,
             &job_handle,
             move |p, _| {
                 if st_cb.current_media_gen() != expected_media_gen
@@ -559,6 +616,7 @@ async fn clean_audio(
         let model_path = models::find_model_path(preset, &models_dir)
             .ok_or_else(|| format!("Model for {:?} is not downloaded yet.", preset))?;
 
+        let _infer_guard = st.try_begin_inference()?;
         let (rust_job_id, job_handle) = st.start_clean_job();
         let event_job_id = job_id.unwrap_or(rust_job_id);
         st.player.pause();
@@ -582,7 +640,7 @@ async fn clean_audio(
             );
         }
 
-        let hw = engine::detect_hardware();
+        let hw = st.refresh_hardware_status();
         let app_cb = app.clone();
         let st_cb = Arc::clone(&st);
         let cb_source_path = progress_source_path.clone();
@@ -594,7 +652,8 @@ async fn clean_audio(
             &session.working_wav,
             &raw_out_wav.0,
             session.info.duration_sec,
-            hw.free_vram_mb,
+            Some(session.probed.sample_rate),
+            &hw,
             &job_handle,
             move |p, _line| {
                 if st_cb.current_clean_job_id() != rust_job_id {
@@ -983,17 +1042,21 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
 async fn copy_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let st = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let hw = engine::detect_hardware();
+        let hw = st.refresh_hardware_status();
         let settings = st.settings.lock().clone();
         let ms = models::list_model_statuses(Path::new(&settings.models_dir));
         let logs: Vec<String> = st.diagnostics.lock().iter().cloned().collect();
         format!(
-            "Audio Polish v0.1.0\nOS: {} ({})\nBackend: {} | GPU: {:?} | Free VRAM: {:?} MB\naudio.cpp: {} | ffmpeg: {}\ncpal available: {}\nModels: {:?}\nRecent logs:\n{}",
+            "Audio Polish v0.1.0\nOS: {} ({})\nBackend: {} | GPU: {:?} | Free VRAM: {:?} MB\nNVIDIA: {} | CUDA installed: {} | CUDA active: {} | CUDA removable: {}\naudio.cpp: {} | ffmpeg: {}\ncpal available: {}\nModels: {:?}\nRecent logs:\n{}",
             std::env::consts::OS,
             std::env::consts::ARCH,
             hw.backend,
             hw.gpu_name,
             hw.free_vram_mb,
+            hw.nvidia_detected,
+            hw.cuda_installed,
+            hw.cuda_active,
+            hw.cuda_removable,
             hw.audiocpp_available,
             hw.ffmpeg_available,
             st.player.is_available(),
@@ -1053,6 +1116,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_hardware_status,
+            install_cuda_accelerator,
+            cancel_cuda_install,
+            remove_cuda_accelerator,
             get_models_status,
             download_model,
             get_settings,

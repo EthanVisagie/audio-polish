@@ -6,8 +6,16 @@ interface Props {
   settings: ExportSettings | null;
   models: ModelStatus[];
   hardware: HardwareStatus | null;
+  cudaBusy: boolean;
+  cudaStage: string | null;
+  cudaProgress: number;
+  cleaning: boolean;
+  previewLoading: boolean;
   onChange: (s: ExportSettings) => void;
   onDownload: (p: Preset) => void;
+  onInstallCuda: () => void;
+  onCancelCuda: () => void;
+  onRemoveCuda: () => void;
   onDiagnostics: () => void;
   onClose: () => void;
 }
@@ -19,7 +27,23 @@ const LOCS: { id: OutputLocationMode; label: string }[] = [
 
 const fmtLufs = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
 
-export default function SettingsPopover({ settings, models, hardware, onChange, onDownload, onDiagnostics, onClose }: Props) {
+export default function SettingsPopover({
+  settings,
+  models,
+  hardware,
+  cudaBusy,
+  cudaStage,
+  cudaProgress,
+  cleaning,
+  previewLoading,
+  onChange,
+  onDownload,
+  onInstallCuda,
+  onCancelCuda,
+  onRemoveCuda,
+  onDiagnostics,
+  onClose,
+}: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [editingLufs, setEditingLufs] = useState(false);
   const [lufsDraft, setLufsDraft] = useState("-14");
@@ -165,6 +189,53 @@ export default function SettingsPopover({ settings, models, hardware, onChange, 
           </div>
         ))}
       </div>
+      {hardware?.nvidia_detected && (
+        <div className="pop-section">
+          <div className="pop-model pop-cuda">
+            <span className="pop-model-name">NVIDIA CUDA</span>
+            {cudaBusy ? (
+              <>
+                <span className="pop-model-size mono">
+                  {cudaStage === "extracting"
+                    ? "Extracting…"
+                    : cudaStage === "verifying"
+                      ? "Verifying…"
+                      : cudaStage === "removing"
+                        ? "Removing…"
+                        : `${Math.round(Math.max(0, Math.min(1, cudaProgress)) * 100)}%`}
+                </span>
+                {cudaStage !== "removing" && (
+                  <button className="mini-btn" onClick={onCancelCuda}>
+                    Cancel
+                  </button>
+                )}
+              </>
+            ) : hardware.cuda_installed ? (
+              <>
+                <span className="pop-model-size mono">{hardware.cuda_active ? "Active" : "Inactive"}</span>
+                {hardware.cuda_removable && (
+                  <button className="mini-btn" onClick={onRemoveCuda} disabled={cleaning || previewLoading}>
+                    Remove
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="pop-model-size mono">1.0 GB</span>
+                <button className="mini-btn" onClick={onInstallCuda} disabled={cleaning || previewLoading}>
+                  <Download size={11} /> Install
+                </button>
+              </>
+            )}
+            {cudaBusy && cudaStage !== "removing" && (
+              <span
+                className="cuda-bar"
+                style={{ width: `${Math.round(Math.max(0, Math.min(1, cudaProgress)) * 100)}%` }}
+              />
+            )}
+          </div>
+        </div>
+      )}
       <div className="pop-footer">
         <span className="pop-hw mono" title={hw}>
           {hw}

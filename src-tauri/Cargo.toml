@@ -32,3 +32,4 @@ dirs = "6"
 parking_lot = "0.12"
 regex = "1"
 rustfft = "6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
