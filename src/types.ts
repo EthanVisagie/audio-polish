@@ -5,6 +5,7 @@ export type OutputLocationMode = "next_to_source" | "cleaned_subfolder";
 export interface ExportSettings {
   output_location: OutputLocationMode;
   auto_level: boolean;
+  target_lufs: number;
   dual_track: boolean;
   wav_only: boolean;
   models_dir: string;

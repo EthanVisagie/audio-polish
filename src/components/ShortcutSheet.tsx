@@ -11,7 +11,7 @@ const ROWS: { keys: string[]; label: string }[] = [
   { keys: ["`"], label: "Flip A ↔ B" },
   { keys: ["1", "2", "3"], label: "Switch preset" },
   { keys: ["L"], label: "Cycle loop length" },
-  { keys: ["⇧←", "⇧→"], label: "Nudge bracket" },
+  { keys: ["←", "→"], label: "Nudge bracket" },
   { keys: ["Drag", "Scroll"], label: "Move bracket" },
   { keys: [MOD_KEY, "↵"], label: "Clean / Cancel" },
   { keys: [MOD_KEY, "O"], label: "Open file" },

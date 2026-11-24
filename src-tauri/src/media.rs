@@ -279,10 +279,15 @@ pub fn export_final_media(
     let exe = find_ffmpeg().ok_or("ffmpeg was not found")?;
     let mut c = Command::new(exe);
     c.args(["-i"]).arg(source).args(["-i"]).arg(cleaned_wav);
-    let filter = if settings.auto_level {
-        "loudnorm=I=-16:TP=-1:LRA=11,alimiter=limit=-1dB:attack=5:release=50:level=disabled"
+    let target_lufs = if settings.target_lufs.is_finite() {
+        settings.target_lufs.clamp(-30.0, -6.0)
     } else {
-        "alimiter=limit=-1dB:attack=5:release=50:level=disabled"
+        -14.0
+    };
+    let filter = if settings.auto_level {
+        format!("loudnorm=I={target_lufs:.1}:TP=-1:LRA=11,alimiter=limit=-1dB:attack=5:release=50:level=disabled")
+    } else {
+        "alimiter=limit=-1dB:attack=5:release=50:level=disabled".to_string()
     };
     if probed.is_video && !settings.wav_only {
         c.args([
@@ -298,7 +303,7 @@ pub fn export_final_media(
         if settings.dual_track {
             c.args(["-map", "0:a:0"]);
         }
-        c.args(["-filter:a:0", filter]);
+        c.args(["-filter:a:0", &filter]);
         if extension == "mp4" {
             c.args(["-c:a:0", "aac", "-b:a:0", "320k", "-movflags", "+faststart"]);
         } else if extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref()) {
@@ -310,7 +315,7 @@ pub fn export_final_media(
             c.args(["-c:a:1", "copy"]);
         }
     } else {
-        c.args(["-map", "1:a", "-af", filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
+        c.args(["-map", "1:a", "-af", &filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
     }
     command_hidden(&mut c).args(["-y"]).arg(&tmp);
     let result = c.output().map_err(|e| e.to_string()).and_then(|o| {
@@ -334,6 +339,7 @@ mod tests {
         ExportSettings {
             output_location: m,
             auto_level: false,
+            target_lufs: -14.0,
             dual_track: false,
             wav_only: false,
             models_dir: String::new(),

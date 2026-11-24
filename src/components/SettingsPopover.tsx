@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
 import type { ExportSettings, HardwareStatus, ModelStatus, OutputLocationMode, Preset } from "../types";
 
@@ -17,8 +17,12 @@ const LOCS: { id: OutputLocationMode; label: string }[] = [
   { id: "cleaned_subfolder", label: "/Cleaned subfolder (keep name)" },
 ];
 
+const fmtLufs = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+
 export default function SettingsPopover({ settings, models, hardware, onChange, onDownload, onDiagnostics, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const [editingLufs, setEditingLufs] = useState(false);
+  const [lufsDraft, setLufsDraft] = useState("-14");
 
   useEffect(() => {
     const down = (e: MouseEvent) => {
@@ -26,7 +30,7 @@ export default function SettingsPopover({ settings, models, hardware, onChange, 
       if (ref.current && !ref.current.contains(t) && !t.closest("[data-settings-toggle]")) onClose();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !editingLufs) onClose();
     };
     document.addEventListener("mousedown", down);
     document.addEventListener("keydown", key);
@@ -34,10 +38,30 @@ export default function SettingsPopover({ settings, models, hardware, onChange, 
       document.removeEventListener("mousedown", down);
       document.removeEventListener("keydown", key);
     };
-  }, [onClose]);
+  }, [onClose, editingLufs]);
 
-  const toggles: { key: "auto_level" | "dual_track" | "wav_only"; label: string }[] = [
-    { key: "auto_level", label: "Auto-Level (-16 LUFS)" },
+  const targetLufs = settings?.target_lufs ?? -14;
+
+  const startEditLufs = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setLufsDraft(fmtLufs(targetLufs));
+    setEditingLufs(true);
+  };
+
+  const commitLufs = () => {
+    setEditingLufs(false);
+    if (!settings) return;
+    const raw = parseFloat(lufsDraft.trim());
+    if (!Number.isFinite(raw)) return;
+    // Allow users to type either "14" or "-14" naturally
+    const signed = raw > 0 ? -raw : raw;
+    const clamped = Math.max(-30, Math.min(-6, Math.round(signed * 2) / 2));
+    if (clamped !== settings.target_lufs) {
+      onChange({ ...settings, target_lufs: clamped });
+    }
+  };
+
+  const toggles: { key: "dual_track" | "wav_only"; label: string }[] = [
     { key: "dual_track", label: "Dual-Track NLE Output" },
     { key: "wav_only", label: "Export WAV Only" },
   ];
@@ -63,6 +87,56 @@ export default function SettingsPopover({ settings, models, hardware, onChange, 
             ))}
           </div>
           <div className="pop-section">
+            <div
+              className="pop-toggle"
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                if (!editingLufs) onChange({ ...settings, auto_level: !settings.auto_level });
+              }}
+              onKeyDown={(e) => {
+                if (!editingLufs && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  onChange({ ...settings, auto_level: !settings.auto_level });
+                }
+              }}
+            >
+              <span className="lufs-row">
+                <span>Auto-Level</span>
+                {editingLufs ? (
+                  <span className="lufs-edit mono" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      className="lufs-input mono"
+                      value={lufsDraft}
+                      autoFocus
+                      aria-label="Target LUFS"
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => setLufsDraft(e.target.value)}
+                      onBlur={commitLufs}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter") commitLufs();
+                        else if (e.key === "Escape") setEditingLufs(false);
+                      }}
+                    />
+                    <span>LUFS</span>
+                  </span>
+                ) : (
+                  <span
+                    className="lufs-chip mono"
+                    title="Double-click to change target LUFS (-30 to -6)"
+                    onDoubleClick={startEditLufs}
+                  >
+                    ({fmtLufs(targetLufs)} LUFS)
+                  </span>
+                )}
+              </span>
+              <span className={"switch" + (settings.auto_level ? " on" : "")}>
+                <span className="knob" />
+              </span>
+            </div>
             {toggles.map((t) => (
               <button key={t.key} className="pop-toggle" onClick={() => onChange({ ...settings, [t.key]: !settings[t.key] })}>
                 <span>{t.label}</span>

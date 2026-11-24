@@ -808,6 +808,46 @@ button:focus-visible,
 .pop-toggle:hover {
   color: #fff;
 }
+.lufs-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lufs-chip {
+  font-size: 10px;
+  color: var(--dim);
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: text;
+  transition: color 0.14s, background 0.14s;
+}
+.lufs-chip:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+}
+.lufs-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--dim);
+}
+.lufs-input {
+  width: 44px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: #fff;
+  font-size: 10px;
+  text-align: right;
+  outline: none;
+  user-select: text;
+}
+.lufs-input:focus {
+  border-color: #fff;
+}
 .switch {
   width: 26px;
   height: 14px;

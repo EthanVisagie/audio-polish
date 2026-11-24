@@ -83,8 +83,13 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> ExportSettings {
 #[tauri::command]
 fn update_settings(
     state: State<'_, Arc<AppState>>,
-    settings: ExportSettings,
+    mut settings: ExportSettings,
 ) -> ExportSettings {
+    settings.target_lufs = if settings.target_lufs.is_finite() {
+        settings.target_lufs.clamp(-30.0, -6.0)
+    } else {
+        -14.0
+    };
     *state.settings.lock() = settings.clone();
     state.save_settings(&settings);
     settings

@@ -41,10 +41,16 @@ pub enum OutputLocationMode {
     CleanedSubfolder,
 }
 
+fn default_target_lufs() -> f32 {
+    -14.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportSettings {
     pub output_location: OutputLocationMode,
     pub auto_level: bool,
+    #[serde(default = "default_target_lufs")]
+    pub target_lufs: f32,
     pub dual_track: bool,
     pub wav_only: bool,
     pub models_dir: String,
@@ -59,6 +65,7 @@ impl Default for ExportSettings {
         Self {
             output_location: OutputLocationMode::NextToSource,
             auto_level: false,
+            target_lufs: default_target_lufs(),
             dual_track: false,
             wav_only: false,
             models_dir: default_models.to_string_lossy().to_string(),

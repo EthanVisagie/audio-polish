@@ -585,10 +585,10 @@ export default function App() {
     } else if (key === "l") {
       const i = LOOPS.findIndex((l) => l.s === loopSec);
       changeLoop(LOOPS[(i + 1) % LOOPS.length].s);
-    } else if (e.shiftKey && e.key === "ArrowLeft") {
+    } else if (e.key === "ArrowLeft" && !(t instanceof HTMLInputElement && t.type === "range")) {
       e.preventDefault();
       nudge(-1);
-    } else if (e.shiftKey && e.key === "ArrowRight") {
+    } else if (e.key === "ArrowRight" && !(t instanceof HTMLInputElement && t.type === "range")) {
       e.preventDefault();
       nudge(1);
     }
