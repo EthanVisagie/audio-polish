@@ -1549,7 +1549,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let wav10 = root.join("spike/corpus/neville_10s_48k.wav");
         let wav60 = root.join("spike/corpus/neville_60s_48k.wav");
-        let reuse_mdl = root.join("spike/models/RE-USE-GGUF/reuse-f32.gguf");
+        let reuse_mdl = root.join("spike/models/RE-USE-GGUF/reuse-nemotronlabs-f32.gguf");
         let sidon_mdl = root.join("spike/models/Sidon-GGUF/sidon-v0.1-f32.gguf");
         let vi_mdl = root.join("spike/models/voice-isolator-GGUF/voice-isolator-offline-f32.gguf");
 

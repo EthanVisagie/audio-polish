@@ -19,7 +19,7 @@ struct Descriptor {
 fn descriptor(p: Preset) -> Descriptor {
     match p {
     Preset::Isolate => Descriptor { display_name:"Isolate Voice", subdir:"voice-isolator-GGUF", filename:"voice-isolator-offline-f32.gguf", size_mb:244, url:"https://huggingface.co/Etherll/voice-isolator-GGUF/resolve/488f02f87199e3f24ad195b5b2d4b44705aca545/voice-isolator-offline-f32.gguf" },
-    Preset::Enhance => Descriptor { display_name:"Clean & Enhance", subdir:"RE-USE-GGUF", filename:"reuse-f32.gguf", size_mb:38, url:"https://huggingface.co/audio-cpp/RE-USE-GGUF/resolve/main/reuse-f32.gguf" },
+    Preset::Enhance => Descriptor { display_name:"Clean & Enhance", subdir:"RE-USE-GGUF", filename:"reuse-nemotronlabs-f32.gguf", size_mb:38, url:"https://huggingface.co/audio-cpp/RE-USE-GGUF/resolve/main/reuse-nemotronlabs-f32.gguf" },
     Preset::Rescue => Descriptor { display_name:"Full Rescue", subdir:"Sidon-GGUF", filename:"sidon-v0.1-f32.gguf", size_mb:939, url:"https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/main/Sidon-GGUF/sidon-v0.1-f32.gguf" },
 }
 }
