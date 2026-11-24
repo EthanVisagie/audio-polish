@@ -40,10 +40,17 @@ pub fn normalize_os_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = resolved.to_string_lossy();
-        let stripped = s.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| {
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-        });
-        PathBuf::from(stripped.replace('/', r"\"))
+        let stripped = s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+        let normalized = stripped.replace('/', r"\");
+        // Preserve \\?\ verbatim prefix when a Windows path approaches/exceeds MAX_PATH (260 chars)
+        if normalized.len() >= 248 && s.starts_with(r"\\?\") {
+            PathBuf::from(s.replace('/', r"\"))
+        } else {
+            PathBuf::from(normalized)
+        }
     }
     #[cfg(not(windows))]
     {

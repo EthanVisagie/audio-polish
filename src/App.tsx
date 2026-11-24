@@ -52,6 +52,11 @@ export default function App() {
   const cancelled = useRef(false);
   const playingRef = useRef(false);
   playingRef.current = playing;
+  const roomToneRef = useRef<RoomTone>(roomTone);
+  roomToneRef.current = roomTone;
+  const listenModeRef = useRef<ListenMode>(listenMode);
+  listenModeRef.current = listenMode;
+  const exportLockRef = useRef(false);
   const wasPlayingRef = useRef(false);
   const cachedKeysRef = useRef<Set<string>>(new Set());
   const prevPresetRef = useRef<Preset>(preset);
@@ -178,9 +183,12 @@ export default function App() {
         setPreview(r);
         setPreviewLoading(false);
         await api.playbackControl("set_loop", true).catch(() => {});
-        await api.playbackControl("set_room_tone", roomTone).catch(() => {});
-        const s = await api.playbackControl("set_mode", listenMode).catch(() => null);
         if (seq !== previewSeq.current) return;
+        await api.playbackControl("set_room_tone", roomToneRef.current).catch(() => {});
+        if (seq !== previewSeq.current) return;
+        const s = await api.playbackControl("set_mode", listenModeRef.current).catch(() => null);
+        if (seq !== previewSeq.current) return;
+        if (s) setPosition(s.position_sec);
         if (wasPlayingRef.current || (shouldResume && s && !s.playing)) {
           wasPlayingRef.current = false;
           const ps = await api.playbackControl("play", null).catch(() => null);
@@ -311,7 +319,8 @@ export default function App() {
     }
   };
   const exportAs = async () => {
-    if (!result || exporting) return;
+    if (!result || exporting || exportLockRef.current) return;
+    exportLockRef.current = true;
     try {
       const dest = await api.pickSavePath(result.file_name, result.extension.replace(".", ""));
       if (!dest) return;
@@ -330,6 +339,8 @@ export default function App() {
     } catch (e) {
       setExporting(false);
       showError(e);
+    } finally {
+      exportLockRef.current = false;
     }
   };
   const startDragFile = async () => {

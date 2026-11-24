@@ -67,6 +67,10 @@ impl PreviewCache {
 
     pub fn insert(&mut self, key: PreviewCacheKey, val: CachedPreview) {
         let new_bytes = val.approx_bytes();
+        if new_bytes > self.max_bytes {
+            // Never exceed the configured byte budget with an oversized single entry
+            return;
+        }
         if let Some(old) = self.entries.insert(key.clone(), val) {
             self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
@@ -76,9 +80,7 @@ impl PreviewCache {
         self.total_bytes += new_bytes;
         self.order.push_back(key);
 
-        while (self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes)
-            && self.entries.len() > 1
-        {
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(removed) = self.entries.remove(&oldest) {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes());

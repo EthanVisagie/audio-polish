@@ -31,6 +31,11 @@ struct AudioShared {
     /// Crossfade progress (0..CROSSFADE_SAMPLES) on mode changes for click-free A/B switches.
     xfade_pos: usize,
     room_tone: RoomTone,
+    /// Monotonic generations committed to this player so stale background jobs can never overwrite newer audio.
+    applied_media_gen: u64,
+    applied_preview_gen: u64,
+    /// Deferred seek target when the user clicks outside the currently loaded bracket before the new preview arrives.
+    pending_seek_sec: Option<f64>,
 }
 
 const CROSSFADE_SAMPLES: usize = 480; // 10 ms at 48 kHz
@@ -123,6 +128,9 @@ impl AudioPlayer {
             prev_mode: ListenMode::Cleaned,
             xfade_pos: CROSSFADE_SAMPLES,
             room_tone: RoomTone::Full,
+            applied_media_gen: 0,
+            applied_preview_gen: 0,
+            pending_seek_sec: None,
         }));
         let stream_ok = Arc::new(AtomicBool::new(false));
 
@@ -201,9 +209,25 @@ impl AudioPlayer {
         self.stream_ok.load(Ordering::Relaxed)
     }
 
+    /// Atomically invalidate older media sessions and pause playback before loading a new clip.
+    pub fn invalidate_media(&self, media_gen: u64) {
+        let mut g = self.shared.lock();
+        if media_gen > g.applied_media_gen {
+            g.applied_media_gen = media_gen;
+            g.applied_preview_gen = 0;
+        }
+        g.pending_seek_sec = None;
+        g.playing = false;
+    }
+
     /// Load a sample-locked Original + Cleaned + Noise preview window into the native player.
+    /// Atomically checks `(media_gen, preview_gen)` under the player lock so stale renders can never overwrite newer audio.
+    /// Returns `true` if applied, `false` if rejected as stale.
+    #[allow(clippy::too_many_arguments)]
     pub fn load_buffers(
         &self,
+        media_gen: u64,
+        preview_gen: u64,
         sample_rate: u32,
         window_start_sec: f64,
         orig: Vec<f32>,
@@ -212,10 +236,25 @@ impl AudioPlayer {
         phase_coherent: bool,
         gain_match_db: f32,
         preserve_playing: bool,
-    ) {
+    ) -> bool {
         let mut g = self.shared.lock();
+        if media_gen < g.applied_media_gen
+            || (media_gen == g.applied_media_gen && preview_gen < g.applied_preview_gen)
+        {
+            return false;
+        }
+        let old_media_gen = g.applied_media_gen;
+        let old_window_start = g.window_start_sec;
+        let old_abs_sec = old_window_start + (g.cursor as f64 / g.sample_rate.max(1) as f64);
+
+        g.applied_media_gen = media_gen;
+        g.applied_preview_gen = preview_gen;
+
         let len = orig.len().min(clean.len());
         let was_playing = g.playing;
+        let new_dur_sec = len as f64 / sample_rate.max(1) as f64;
+        let new_window_end = window_start_sec + new_dur_sec;
+
         g.sample_rate = sample_rate;
         g.window_start_sec = window_start_sec;
         g.orig = orig;
@@ -225,10 +264,35 @@ impl AudioPlayer {
         g.clean_gain_linear = 10f32.powf(gain_match_db / 20.0);
         g.loop_start = 0;
         g.loop_end = len;
-        if g.cursor >= len {
+
+        if len == 0 {
+            g.cursor = 0;
+            g.pending_seek_sec = None;
+        } else if let Some(target_sec) = g.pending_seek_sec.take() {
+            if target_sec >= window_start_sec - 0.05 && target_sec <= new_window_end + 0.05 {
+                let rel = (target_sec - window_start_sec).max(0.0);
+                g.cursor = ((rel * sample_rate as f64) as usize).min(len.saturating_sub(1));
+            } else {
+                g.cursor = 0;
+            }
+        } else if old_media_gen == media_gen && (window_start_sec - old_window_start).abs() < 0.05 {
+            // Same bracket (e.g. A/B/C preset switch): preserve exact sample cursor seamlessly
+            if g.cursor >= len {
+                g.cursor = 0;
+            }
+        } else if old_media_gen == media_gen
+            && old_abs_sec >= window_start_sec
+            && old_abs_sec < new_window_end
+        {
+            // Overlapping bracket shift: preserve absolute timeline position
+            let rel = (old_abs_sec - window_start_sec).max(0.0);
+            g.cursor = ((rel * sample_rate as f64) as usize).min(len.saturating_sub(1));
+        } else {
             g.cursor = 0;
         }
+
         g.playing = preserve_playing && was_playing && len > 0;
+        true
     }
 
     pub fn play(&self) -> PlaybackState {
@@ -250,9 +314,20 @@ impl AudioPlayer {
 
     pub fn seek_timeline_sec(&self, timeline_sec: f64) -> PlaybackState {
         let mut g = self.shared.lock();
-        let rel = (timeline_sec - g.window_start_sec).max(0.0);
-        let idx = (rel * g.sample_rate as f64) as usize;
-        g.cursor = idx.min(g.orig.len().saturating_sub(1));
+        let dur_sec = g.orig.len() as f64 / g.sample_rate.max(1) as f64;
+        let window_end = g.window_start_sec + dur_sec;
+        if !g.orig.is_empty()
+            && timeline_sec >= g.window_start_sec - 0.05
+            && timeline_sec <= window_end + 0.05
+        {
+            let rel = (timeline_sec - g.window_start_sec).max(0.0);
+            let idx = (rel * g.sample_rate as f64) as usize;
+            g.cursor = idx.min(g.orig.len().saturating_sub(1));
+            g.pending_seek_sec = None;
+        } else {
+            // Clicked outside current buffer; apply once the new bracket loads
+            g.pending_seek_sec = Some(timeline_sec.max(0.0));
+        }
         Self::snapshot(&g)
     }
 

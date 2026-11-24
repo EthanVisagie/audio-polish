@@ -98,7 +98,7 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
     // Invalidate all in-flight previews immediately before probing/extracting the new clip
     let media_gen = state.next_media_gen();
     state.cancel_preview_job();
-    state.player.pause();
+    state.player.invalidate_media(media_gen);
 
     let probed = media::probe_media(path)?;
     let working_wav = state
@@ -157,6 +157,8 @@ fn load_media_sync(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
     let initial_clean = initial_orig.clone();
     let initial_noise = vec![0.0; initial_orig.len()];
     state.player.load_buffers(
+        media_gen,
+        0,
         sr,
         first_speech_sec,
         initial_orig,
@@ -241,20 +243,26 @@ async fn render_preview(
 
         // Fast path: instant cache hit when switching presets or revisiting bracket (keeps playback seamless)
         if let Some(cached) = st.preview_cache.lock().get(&cache_key) {
-            if st.current_media_gen() == expected_media_gen
-                && st.current_preview_gen() == preview_gen
+            if st.current_media_gen() != expected_media_gen
+                || st.current_preview_gen() != preview_gen
             {
-                let phase_coherent = preset != Preset::Rescue;
-                st.player.load_buffers(
-                    cached.sample_rate,
-                    cached.result.start_sec,
-                    cached.orig_samples,
-                    cached.clean_samples,
-                    cached.noise_samples,
-                    phase_coherent,
-                    cached.result.gain_match_db,
-                    true,
-                );
+                return Err("Cancelled".into());
+            }
+            let phase_coherent = preset != Preset::Rescue;
+            let applied = st.player.load_buffers(
+                expected_media_gen,
+                preview_gen,
+                cached.sample_rate,
+                cached.result.start_sec,
+                cached.orig_samples,
+                cached.clean_samples,
+                cached.noise_samples,
+                phase_coherent,
+                cached.result.gain_match_db,
+                true,
+            );
+            if !applied {
+                return Err("Cancelled".into());
             }
             return Ok(cached.result);
         }
@@ -381,14 +389,16 @@ async fn render_preview(
             used_cpu_fallback: outcome.used_cpu_fallback,
         };
 
-        // Final generation check before mutating live playback or cache
+        // Final generation check + atomic player commit so stale renders can never overwrite newer audio
         if st.current_media_gen() != expected_media_gen
             || st.current_preview_gen() != preview_gen
         {
             return Err("Cancelled".into());
         }
 
-        st.player.load_buffers(
+        let applied = st.player.load_buffers(
+            expected_media_gen,
+            preview_gen,
             out_sr,
             clamped_start,
             orig_aligned.clone(),
@@ -398,6 +408,9 @@ async fn render_preview(
             gain_match_db,
             true,
         );
+        if !applied {
+            return Err("Cancelled".into());
+        }
 
         st.preview_cache.lock().insert(
             cache_key,

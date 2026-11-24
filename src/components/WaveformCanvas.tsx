@@ -65,9 +65,16 @@ export default function WaveformCanvas(props: Props) {
       ctx.lineWidth = 1;
       ctx.strokeRect(bx + 0.5, 0.5, Math.max(0, bw - 1), h - 1);
 
-      const hasFreshPreview = Boolean(pv && pv.preset === p.preset && !p.previewLoading);
+      const expectedDur = Math.max(1, bEnd - bStart);
+      const hasFreshPreview = Boolean(
+        pv &&
+          pv.preset === p.preset &&
+          Math.abs(pv.start_sec - bStart) < 0.15 &&
+          Math.abs(pv.duration_sec - expectedDur) < 0.25 &&
+          !p.previewLoading,
+      );
       const useClean = hasFreshPreview && p.listenMode !== "original";
-      const showBracketLoader = !p.cleaning && (p.previewLoading || (p.listenMode !== "original" && !hasFreshPreview));
+      const showBracketLoader = !p.cleaning && p.previewLoading;
       const cleanArr = hasFreshPreview && pv ? (p.listenMode === "noise" ? pv.waveform_noise : pv.waveform_clean) : [];
 
       for (let i = 0; i < n; i++) {
