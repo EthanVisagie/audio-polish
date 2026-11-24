@@ -160,6 +160,14 @@ pub struct CleanProgressEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewProgressEvent {
+    pub preset: Preset,
+    pub start_sec: f64,
+    pub duration_sec: f64,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDownloadProgressEvent {
     pub preset: Preset,
     pub downloaded_bytes: u64,

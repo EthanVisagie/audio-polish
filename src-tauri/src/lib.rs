@@ -9,7 +9,8 @@ pub mod types;
 use crate::state::{AppState, CachedPreview, LoadedMediaSession, PreviewCacheKey};
 use crate::types::{
     CleanProgressEvent, CleanResult, ExportSettings, HardwareStatus, ListenMode, MediaInfo,
-    ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset, PreviewResult, RoomTone,
+    ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset, PreviewProgressEvent,
+    PreviewResult, RoomTone,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -212,6 +213,7 @@ async fn load_sample_clip(state: State<'_, Arc<AppState>>) -> Result<MediaInfo, 
 
 #[tauri::command]
 async fn render_preview(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     preset: Preset,
     start_sec: f64,
@@ -293,6 +295,18 @@ async fn render_preview(
         dsp::write_wav_f32(&slice_in.0, &all_samples[s0..s1], sr, 1)?;
 
         let hw = engine::detect_hardware();
+        let app_cb = app.clone();
+        let st_cb = Arc::clone(&st);
+        let last_permille = std::sync::atomic::AtomicU32::new(0);
+        let _ = app.emit(
+            "preview-progress",
+            PreviewProgressEvent {
+                preset,
+                start_sec: clamped_start,
+                duration_sec: clamped_dur,
+                progress: 0.04,
+            },
+        );
         let outcome = engine::run_inference(
             preset,
             &model_path,
@@ -301,7 +315,28 @@ async fn render_preview(
             pad_dur,
             hw.free_vram_mb,
             &job_handle,
-            |_, _| {},
+            move |p, _| {
+                if st_cb.current_media_gen() != expected_media_gen
+                    || st_cb.current_preview_gen() != preview_gen
+                {
+                    return;
+                }
+                let scaled = (0.04 + p * 0.90).clamp(0.04, 0.96);
+                let pm = (scaled * 1000.0) as u32;
+                let prev = last_permille.load(std::sync::atomic::Ordering::Relaxed);
+                if pm > prev + 4 {
+                    last_permille.store(pm, std::sync::atomic::Ordering::Relaxed);
+                    let _ = app_cb.emit(
+                        "preview-progress",
+                        PreviewProgressEvent {
+                            preset,
+                            start_sec: clamped_start,
+                            duration_sec: clamped_dur,
+                            progress: scaled,
+                        },
+                    );
+                }
+            },
         )?;
 
         // Drop stale result if user switched file or moved bracket while inference ran
@@ -519,6 +554,7 @@ async fn clean_audio(
         let hw = engine::detect_hardware();
         let app_cb = app.clone();
         let t0 = started;
+        let last_permille = std::sync::atomic::AtomicU32::new(0);
         let outcome = engine::run_inference(
             preset,
             &model_path,
@@ -529,6 +565,12 @@ async fn clean_audio(
             &job_handle,
             move |p, _line| {
                 let scaled = (0.05 + p * 0.85).clamp(0.05, 0.90);
+                let pm = (scaled * 1000.0) as u32;
+                let prev = last_permille.load(std::sync::atomic::Ordering::Relaxed);
+                if pm <= prev + 4 {
+                    return;
+                }
+                last_permille.store(pm, std::sync::atomic::Ordering::Relaxed);
                 let eta = if p > 0.05 {
                     let elapsed = t0.elapsed().as_secs_f64();
                     Some((elapsed / p as f64) * (1.0 - p as f64))

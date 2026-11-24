@@ -12,6 +12,7 @@ interface Props {
   bracketStart: number;
   preview: PreviewResult | null;
   previewLoading: boolean;
+  previewProgress: number;
   position: number;
   playing: boolean;
   cleaning: boolean;
@@ -138,6 +139,7 @@ export default function WorkspaceView(p: Props) {
             preset={p.preset}
             preview={p.preview}
             previewLoading={p.previewLoading}
+            previewProgress={p.previewProgress}
             listenMode={p.listenMode}
             bracketStart={p.bracketStart}
             loopSec={p.loopSec}

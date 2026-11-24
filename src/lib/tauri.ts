@@ -12,6 +12,7 @@ import type {
   ModelDownloadProgressEvent,
   ModelStatus,
   PlaybackState,
+  PreviewProgressEvent,
   PreviewResult,
   Preset,
   RoomTone,
@@ -64,6 +65,7 @@ async function on<T>(event: string, cb: (p: T) => void): Promise<() => void> {
   return listen<T>(event, (e) => cb(e.payload));
 }
 export const onCleanProgress = (cb: (e: CleanProgressEvent) => void) => on("clean-progress", cb);
+export const onPreviewProgress = (cb: (e: PreviewProgressEvent) => void) => on("preview-progress", cb);
 export const onModelDownloadProgress = (cb: (e: ModelDownloadProgressEvent) => void) =>
   on("model-download-progress", cb);
 export const onPlaybackPosition = (cb: (e: { position_sec: number; playing: boolean }) => void) =>

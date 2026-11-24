@@ -78,6 +78,13 @@ export interface CleanProgressEvent {
   eta_sec: number | null;
 }
 
+export interface PreviewProgressEvent {
+  preset: Preset;
+  start_sec: number;
+  duration_sec: number;
+  progress: number;
+}
+
 export interface ModelDownloadProgressEvent {
   preset: Preset;
   downloaded_bytes: number;

@@ -6,6 +6,7 @@ interface Props {
   preset: Preset;
   preview: PreviewResult | null;
   previewLoading: boolean;
+  previewProgress: number;
   listenMode: ListenMode;
   bracketStart: number;
   loopSec: number;
@@ -29,6 +30,7 @@ export default function WaveformCanvas(props: Props) {
     let raf = 0;
     let w = 0;
     let h = 0;
+    let dispPreviewProg = 0;
 
     const resize = () => {
       const dpr = window.devicePixelRatio || 1;
@@ -56,11 +58,36 @@ export default function WaveformCanvas(props: Props) {
       const bStart = p.bracketStart;
       const bEnd = Math.min(dur, bStart + p.loopSec);
 
-      // bracket highlight
+      // bracket highlight + smooth left-to-right preview progress fill
       const bx = (bStart / dur) * w;
       const bw = ((bEnd - bStart) / dur) * w;
+      const showBracketLoader = !p.cleaning && p.previewLoading;
+
       ctx.fillStyle = "rgba(255,255,255,0.07)";
       ctx.fillRect(bx, 0, bw, h);
+
+      if (showBracketLoader) {
+        const target = Math.max(0.03, Math.min(1, p.previewProgress));
+        dispPreviewProg = reduced ? target : dispPreviewProg + (target - dispPreviewProg) * 0.16;
+        const fillW = Math.max(0, Math.min(bw, bw * dispPreviewProg));
+        if (fillW > 0.5) {
+          ctx.fillStyle = "rgba(255,255,255,0.11)";
+          ctx.fillRect(bx, 0, fillW, h);
+          const glowW = Math.min(24, fillW);
+          const grad = ctx.createLinearGradient(bx + fillW - glowW, 0, bx + fillW, 0);
+          grad.addColorStop(0, "rgba(255,255,255,0)");
+          grad.addColorStop(1, "rgba(255,255,255,0.16)");
+          ctx.fillStyle = grad;
+          ctx.fillRect(bx + fillW - glowW, 0, glowW, h);
+          ctx.fillStyle = "rgba(255,255,255,0.42)";
+          ctx.fillRect(bx + fillW - 1, 0, 1, h);
+          ctx.fillStyle = "rgba(255,255,255,0.65)";
+          ctx.fillRect(bx, h - 2, fillW, 2);
+        }
+      } else {
+        dispPreviewProg = 0;
+      }
+
       ctx.strokeStyle = "rgba(255,255,255,0.22)";
       ctx.lineWidth = 1;
       ctx.strokeRect(bx + 0.5, 0.5, Math.max(0, bw - 1), h - 1);
@@ -74,7 +101,6 @@ export default function WaveformCanvas(props: Props) {
           !p.previewLoading,
       );
       const useClean = hasFreshPreview && p.listenMode !== "original";
-      const showBracketLoader = !p.cleaning && p.previewLoading;
       const cleanArr = hasFreshPreview && pv ? (p.listenMode === "noise" ? pv.waveform_noise : pv.waveform_clean) : [];
 
       for (let i = 0; i < n; i++) {

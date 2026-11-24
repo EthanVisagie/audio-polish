@@ -31,6 +31,7 @@ export default function App() {
   const [bracketStart, setBracketStart] = useState(0);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewProgress, setPreviewProgress] = useState(0);
   const [position, setPosition] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -52,11 +53,19 @@ export default function App() {
   const cancelled = useRef(false);
   const playingRef = useRef(false);
   playingRef.current = playing;
+  const presetRef = useRef<Preset>(preset);
+  presetRef.current = preset;
+  const bracketStartRef = useRef(bracketStart);
+  bracketStartRef.current = bracketStart;
+  const resultRef = useRef<CleanResult | null>(result);
+  resultRef.current = result;
   const roomToneRef = useRef<RoomTone>(roomTone);
   roomToneRef.current = roomTone;
   const listenModeRef = useRef<ListenMode>(listenMode);
   listenModeRef.current = listenMode;
   const exportLockRef = useRef(false);
+  const isDraggingOutRef = useRef(false);
+  const dragOutCooldownRef = useRef<number | undefined>(undefined);
   const wasPlayingRef = useRef(false);
   const cachedKeysRef = useRef<Set<string>>(new Set());
   const prevPresetRef = useRef<Preset>(preset);
@@ -77,6 +86,11 @@ export default function App() {
     api.getDragIconPath().then((p) => { dragIconRef.current = p; }).catch(() => {});
     const unsubs: Promise<() => void>[] = [
       api.onCleanProgress((e) => setProgress(pctOf(e.progress))),
+      api.onPreviewProgress((e) => {
+        if (e.preset === presetRef.current && Math.abs(e.start_sec - bracketStartRef.current) < 0.25) {
+          setPreviewProgress(Math.max(0, Math.min(1, e.progress)));
+        }
+      }),
       api.onModelDownloadProgress((e) =>
         setModels((ms) => ms.map((m) => (m.preset === e.preset ? { ...m, downloading: true, progress: e.progress } : m))),
       ),
@@ -117,9 +131,14 @@ export default function App() {
   const stateRef = useRef({ view, cleaning, loadPath });
   stateRef.current = { view, cleaning, loadPath };
 
-  // native drag & drop
+  // native drag & drop (ignoring self-drops when dragging finished file out of DoneView)
   useEffect(() => {
+    const normPath = (p: string) => p.replace(/\//g, "\\").toLowerCase();
     const un = api.onFileDrop((e) => {
+      if (isDraggingOutRef.current) {
+        setDragHover(false);
+        return;
+      }
       if (e.type === "enter" || e.type === "over") setDragHover(true);
       else if (e.type === "leave") setDragHover(false);
       else {
@@ -127,6 +146,13 @@ export default function App() {
         const path = e.paths?.[0];
         const ext = path?.split(".").pop()?.toLowerCase() ?? "";
         if (!path || stateRef.current.cleaning) return;
+        if (
+          stateRef.current.view === "done" &&
+          resultRef.current &&
+          normPath(path) === normPath(resultRef.current.output_path)
+        ) {
+          return;
+        }
         if (!api.MEDIA_EXTENSIONS.includes(ext)) {
           showError("Unsupported file type");
           return;
@@ -159,6 +185,7 @@ export default function App() {
       spinnerTimer = window.setTimeout(() => {
         if (seq === previewSeq.current) {
           setPreview(null);
+          setPreviewProgress(0);
           setPreviewLoading(true);
         }
       }, 90);
@@ -169,6 +196,7 @@ export default function App() {
         void api.playbackControl("pause", null).catch(() => {});
       }
       setPreview(null);
+      setPreviewProgress(0);
       setPreviewLoading(true);
     }
 
@@ -181,6 +209,7 @@ export default function App() {
         window.clearTimeout(spinnerTimer);
         cachedKeysRef.current.add(cacheKey);
         setPreview(r);
+        setPreviewProgress(0);
         setPreviewLoading(false);
         await api.playbackControl("set_loop", true).catch(() => {});
         if (seq !== previewSeq.current) return;
@@ -200,6 +229,7 @@ export default function App() {
       } catch (e) {
         if (seq !== previewSeq.current) return;
         window.clearTimeout(spinnerTimer);
+        setPreviewProgress(0);
         setPreviewLoading(false);
         wasPlayingRef.current = false;
         const msg = e instanceof Error ? e.message : String(e);
@@ -345,12 +375,18 @@ export default function App() {
   };
   const startDragFile = async () => {
     if (!result) return;
+    isDraggingOutRef.current = true;
+    window.clearTimeout(dragOutCooldownRef.current);
     try {
       const icon = dragIconRef.current ?? (await api.getDragIconPath());
       dragIconRef.current = icon;
       await api.startNativeDrag(result.output_path, icon);
     } catch (e) {
       showError(e);
+    } finally {
+      dragOutCooldownRef.current = window.setTimeout(() => {
+        isDraggingOutRef.current = false;
+      }, 350);
     }
   };
   const changeSettings = async (s: ExportSettings) => {
@@ -447,6 +483,7 @@ export default function App() {
             bracketStart={bracketStart}
             preview={preview}
             previewLoading={previewLoading}
+            previewProgress={previewProgress}
             position={position}
             playing={playing}
             cleaning={cleaning}
