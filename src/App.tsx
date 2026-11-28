@@ -22,6 +22,7 @@ import {
 import type {
   CleanResult,
   ExportSettings,
+  FillerModelStatus,
   HardwareStatus,
   ListenMode,
   MediaInfo,
@@ -86,6 +87,7 @@ export default function App() {
   const [exported, setExported] = useState(false);
   const [settings, setSettings] = useState<ExportSettings | null>(null);
   const [models, setModels] = useState<ModelStatus[]>([]);
+  const [fillerModel, setFillerModel] = useState<FillerModelStatus | null>(null);
   const [hardware, setHardware] = useState<HardwareStatus | null>(null);
   const [cudaBusy, setCudaBusy] = useState(false);
   const [cudaStage, setCudaStage] = useState<string | null>(null);
@@ -211,6 +213,7 @@ export default function App() {
   useEffect(() => {
     api.getSettings().then(setSettings).catch(() => {});
     api.getModelsStatus().then(setModels).catch(() => {});
+    api.getFillerModelStatus().then(setFillerModel).catch(() => {});
     api.getHardwareStatus().then(setHardware).catch(() => {});
     api
       .getDragIconPath()
@@ -255,6 +258,9 @@ export default function App() {
       }),
       api.onModelDownloadProgress((e) =>
         setModels((ms) => ms.map((m) => (m.preset === e.preset ? { ...m, downloading: true, progress: e.progress } : m))),
+      ),
+      api.onFillerModelDownloadProgress((e) =>
+        setFillerModel((fm) => (fm ? { ...fm, downloading: true, progress: e.progress } : fm)),
       ),
       api.onCudaDownloadProgress((e) => {
         if (!cudaOpActiveRef.current) return;
@@ -800,6 +806,17 @@ export default function App() {
     }
   };
 
+  const downloadFiller = async () => {
+    setFillerModel((fm) => (fm ? { ...fm, downloading: true, progress: 0 } : fm));
+    try {
+      const fm = await api.downloadFillerModel();
+      setFillerModel(fm);
+    } catch (e) {
+      setFillerModel((fm) => (fm ? { ...fm, downloading: false } : fm));
+      showError(e);
+    }
+  };
+
   const installCuda = async () => {
     if (cudaBusy || cleaning || previewLoading) return;
     cudaOpActiveRef.current = true;
@@ -857,6 +874,10 @@ export default function App() {
     const m = models.find((x) => x.preset === preset);
     if (m && !m.installed) {
       showError("Download this model first");
+      return;
+    }
+    if (settings.remove_fillers && fillerModel && !fillerModel.installed) {
+      showError("Download Filler Detector first in Settings");
       return;
     }
     const singleId = queueRef.current.items.length === 1 ? queueRef.current.items[0].id : null;
@@ -925,6 +946,10 @@ export default function App() {
       const label = PRESETS.find((x) => x.id === p)?.label ?? p;
       const cnt = todo.filter((i) => i.preset === p).length;
       showError(`Download ${label} first · used by ${cnt} ${cnt === 1 ? "clip" : "clips"}`);
+      return;
+    }
+    if (settings.remove_fillers && fillerModel && !fillerModel.installed) {
+      showError("Download Filler Detector first in Settings");
       return;
     }
 
@@ -1592,6 +1617,7 @@ export default function App() {
         <SettingsPopover
           settings={settings}
           models={models}
+          fillerModel={fillerModel}
           hardware={hardware}
           cudaBusy={cudaBusy}
           cudaStage={cudaStage}
@@ -1600,6 +1626,7 @@ export default function App() {
           previewLoading={previewLoading}
           onChange={changeSettings}
           onDownload={download}
+          onDownloadFiller={() => void downloadFiller()}
           onInstallCuda={() => void installCuda()}
           onCancelCuda={cancelCuda}
           onRemoveCuda={() => void removeCuda()}

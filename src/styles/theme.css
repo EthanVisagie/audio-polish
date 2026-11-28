@@ -875,6 +875,60 @@ button:focus-visible,
   transform: translateX(12px);
   background: #000;
 }
+
+.pop-sub {
+  margin-top: 4px;
+  padding: 6px 0 2px 10px;
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.pop-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pop-sub-label {
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.pop-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  gap: 2px;
+}
+.pop-seg-btn {
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--dim);
+  transition: background 0.14s, color 0.14s;
+}
+.pop-seg-btn:hover {
+  color: #fff;
+}
+.pop-seg-btn.on {
+  background: #fff;
+  color: #000;
+  font-weight: 500;
+}
+.pop-hint {
+  font-size: 10px;
+  color: var(--dim);
+  opacity: 0.78;
+}
+.pop-sub-toggle {
+  height: 24px;
+}
+.pop-sub-dl {
+  padding-top: 2px;
+}
 .pop-model {
   display: flex;
   align-items: center;

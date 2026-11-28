@@ -1,5 +1,6 @@
 pub mod dsp;
 pub mod engine;
+pub mod filler;
 pub mod media;
 pub mod models;
 pub mod playback;
@@ -8,7 +9,8 @@ pub mod types;
 
 use crate::state::{AppState, CachedPreview, LoadedMediaSession, PreviewCacheKey};
 use crate::types::{
-    CleanProgressEvent, CleanResult, CudaDownloadProgressEvent, ExportSettings, HardwareStatus,
+    CleanProgressEvent, CleanResult, CudaDownloadProgressEvent, ExportSettings,
+    FillerModelDownloadProgressEvent, FillerModelStatus, HardwareStatus,
     ListenMode, MediaInfo, ModelDownloadProgressEvent, ModelStatus, PlaybackState, Preset,
     PreviewProgressEvent, PreviewResult, ScanResult,
 };
@@ -128,6 +130,45 @@ async fn download_model(
         .into_iter()
         .find(|m| m.preset == preset)
         .ok_or_else(|| "Model status unavailable after download".into())
+}
+
+
+#[tauri::command]
+async fn get_filler_model_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<FillerModelStatus, String> {
+    let dir = PathBuf::from(&state.settings.lock().models_dir);
+    Ok(models::get_filler_model_status(&dir))
+}
+
+#[tauri::command]
+async fn download_filler_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<FillerModelStatus, String> {
+    let dir = PathBuf::from(&state.settings.lock().models_dir);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let app_cb = app.clone();
+    state.push_log("Downloading Filler Detector model");
+    let dest = models::download_filler_model(&dir, cancel, move |downloaded, total| {
+        let progress = if total > 0 {
+            (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let _ = app_cb.emit(
+            "filler-model-download-progress",
+            FillerModelDownloadProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                progress,
+            },
+        );
+    })
+    .await?;
+
+    state.push_log(format!("Downloaded Filler Detector to {}", dest.display()));
+    Ok(models::get_filler_model_status(&dir))
 }
 
 #[tauri::command]
@@ -615,6 +656,14 @@ async fn clean_audio(
         let models_dir = PathBuf::from(&settings.models_dir);
         let model_path = models::find_model_path(preset, &models_dir)
             .ok_or_else(|| format!("Model for {:?} is not downloaded yet.", preset))?;
+        let filler_model_path = if settings.remove_fillers {
+            Some(
+                models::find_filler_model_path(&models_dir)
+                    .ok_or_else(|| "Filler Detector model is not downloaded yet. Download it in Settings.".to_string())?,
+            )
+        } else {
+            None
+        };
 
         let _infer_guard = st.try_begin_inference()?;
         let (rust_job_id, job_handle) = st.start_clean_job();
@@ -709,12 +758,10 @@ async fn clean_audio(
         };
 
         // Fully streaming finalize path: zero full-file sample Vecs in RAM (drops 2h podcast peak from ~5.5 GB to ~12 MB)
-        let (export_wav_path, waveform_clean) = if clamped_strength >= 0.999 {
-            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&raw_out_wav.0, WAVEFORM_BARS)?;
-            (&raw_out_wav.0, peaks)
+        let base_wav_path: &Path = if clamped_strength >= 0.999 {
+            &raw_out_wav.0
         } else if clamped_strength <= 0.001 {
-            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&session.working_wav, WAVEFORM_BARS)?;
-            (&session.working_wav, peaks)
+            &session.working_wav
         } else {
             if preset != Preset::Rescue {
                 dsp::blend_wav_phase_coherent_streaming(
@@ -736,12 +783,85 @@ async fn clean_audio(
             if job_handle.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            let (peaks, _, _, _) = dsp::compute_peaks_from_wav(&blended_wav.0, WAVEFORM_BARS)?;
-            (&blended_wav.0, peaks)
+            &blended_wav.0
+        };
+
+        let filler_wav = TempFileGuard(st.temp_dir.join(format!("clean_filler_{id}.wav")));
+        let mut fillers_removed = 0u32;
+        let mut pauses_tightened = 0u32;
+        let mut time_saved_sec = 0.0_f64;
+        let mut final_duration_sec = session.info.duration_sec;
+        let mut video_keep_segments: Option<Vec<(f64, f64)>> = None;
+
+        let export_wav_path: &Path = if let Some(ref fm_path) = filler_model_path {
+            if st.current_clean_job_id() == rust_job_id {
+                let _ = app.emit(
+                    "clean-progress",
+                    CleanProgressEvent {
+                        job_id: event_job_id,
+                        progress: 0.92,
+                        stage: "Removing fillers".into(),
+                        eta_sec: None,
+                        source_path: progress_source_path.clone(),
+                    },
+                );
+            }
+            let app_f = app.clone();
+            let st_f = Arc::clone(&st);
+            let src_f = progress_source_path.clone();
+            let outcome_f = filler::process_wav_file(
+                base_wav_path,
+                &filler_wav.0,
+                fm_path,
+                settings.filler_mode,
+                settings.filler_sensitivity,
+                settings.tighten_pauses,
+                &st.temp_dir,
+                Some(&job_handle),
+                move |p| {
+                    if st_f.current_clean_job_id() == rust_job_id {
+                        let _ = app_f.emit(
+                            "clean-progress",
+                            CleanProgressEvent {
+                                job_id: event_job_id,
+                                progress: (0.92 + p * 0.05).clamp(0.92, 0.97),
+                                stage: "Removing fillers".into(),
+                                eta_sec: None,
+                                source_path: src_f.clone(),
+                            },
+                        );
+                    }
+                },
+            )?;
+            fillers_removed = outcome_f.fillers_removed;
+            pauses_tightened = outcome_f.pauses_tightened;
+            time_saved_sec = outcome_f.time_saved_sec;
+            final_duration_sec = outcome_f.output_duration_sec;
+            video_keep_segments = outcome_f.keep_segments_sec;
+            &filler_wav.0
+        } else {
+            base_wav_path
         };
 
         if job_handle.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
+        }
+
+        let (waveform_clean, _, _, _) = dsp::compute_peaks_from_wav(export_wav_path, WAVEFORM_BARS)?;
+
+        if video_keep_segments.is_some() && session.info.is_video && !settings.wav_only {
+            if st.current_clean_job_id() == rust_job_id {
+                let _ = app.emit(
+                    "clean-progress",
+                    CleanProgressEvent {
+                        job_id: event_job_id,
+                        progress: 0.97,
+                        stage: "Cutting video".into(),
+                        eta_sec: None,
+                        source_path: progress_source_path.clone(),
+                    },
+                );
+            }
         }
 
         let source_path = PathBuf::from(&session.info.path);
@@ -752,6 +872,7 @@ async fn clean_audio(
             &session.probed,
             &settings,
             &out_path,
+            video_keep_segments.as_deref(),
             Some(&job_handle),
         )?;
 
@@ -792,11 +913,14 @@ async fn clean_audio(
             output_path: final_path.to_string_lossy().to_string(),
             file_name,
             extension,
-            duration_sec: session.info.duration_sec,
+            duration_sec: final_duration_sec,
             preset,
             backend_used: outcome.backend_used,
             elapsed_ms: started.elapsed().as_millis() as u64,
             waveform_clean,
+            fillers_removed,
+            pauses_tightened,
+            time_saved_sec,
         })
     })
     .await
@@ -1045,9 +1169,10 @@ async fn copy_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, Str
         let hw = st.refresh_hardware_status();
         let settings = st.settings.lock().clone();
         let ms = models::list_model_statuses(Path::new(&settings.models_dir));
+        let fm = models::get_filler_model_status(Path::new(&settings.models_dir));
         let logs: Vec<String> = st.diagnostics.lock().iter().cloned().collect();
         format!(
-            "Audio Polish v0.1.0\nOS: {} ({})\nBackend: {} | GPU: {:?} | Free VRAM: {:?} MB\nNVIDIA: {} | CUDA installed: {} | CUDA active: {} | CUDA removable: {}\naudio.cpp: {} | ffmpeg: {}\ncpal available: {}\nModels: {:?}\nRecent logs:\n{}",
+            "Audio Polish v0.1.0\nOS: {} ({})\nBackend: {} | GPU: {:?} | Free VRAM: {:?} MB\nNVIDIA: {} | CUDA installed: {} | CUDA active: {} | CUDA removable: {}\naudio.cpp: {} | ffmpeg: {}\ncpal available: {}\nModels: {:?} | Filler: {}\nRecent logs:\n{}",
             std::env::consts::OS,
             std::env::consts::ARCH,
             hw.backend,
@@ -1063,6 +1188,7 @@ async fn copy_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, Str
             ms.iter()
                 .map(|m| format!("{}:{}", m.display_name, m.installed))
                 .collect::<Vec<_>>(),
+            fm.installed,
             logs.join("\n")
         )
     })
@@ -1121,6 +1247,8 @@ pub fn run() {
             remove_cuda_accelerator,
             get_models_status,
             download_model,
+            get_filler_model_status,
+            download_filler_model,
             get_settings,
             update_settings,
             load_media,

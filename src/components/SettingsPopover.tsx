@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
-import type { ExportSettings, HardwareStatus, ModelStatus, OutputLocationMode, Preset } from "../types";
+import type {
+  ExportSettings,
+  FillerMode,
+  FillerModelStatus,
+  FillerSensitivity,
+  HardwareStatus,
+  ModelStatus,
+  OutputLocationMode,
+  Preset,
+} from "../types";
 
 interface Props {
   settings: ExportSettings | null;
   models: ModelStatus[];
+  fillerModel: FillerModelStatus | null;
   hardware: HardwareStatus | null;
   cudaBusy: boolean;
   cudaStage: string | null;
@@ -13,6 +23,7 @@ interface Props {
   previewLoading: boolean;
   onChange: (s: ExportSettings) => void;
   onDownload: (p: Preset) => void;
+  onDownloadFiller: () => void;
   onInstallCuda: () => void;
   onCancelCuda: () => void;
   onRemoveCuda: () => void;
@@ -25,11 +36,22 @@ const LOCS: { id: OutputLocationMode; label: string }[] = [
   { id: "cleaned_subfolder", label: "/Cleaned subfolder (keep name)" },
 ];
 
+const FILLER_MODES: { id: FillerMode; label: string }[] = [
+  { id: "keep_timing", label: "Keep Timing" },
+  { id: "tight_cut", label: "Tight Cut" },
+];
+
+const FILLER_SENSITIVITIES: { id: FillerSensitivity; label: string }[] = [
+  { id: "safe", label: "Safe (0.90)" },
+  { id: "balanced", label: "Balanced (0.85)" },
+];
+
 const fmtLufs = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
 
 export default function SettingsPopover({
   settings,
   models,
+  fillerModel,
   hardware,
   cudaBusy,
   cudaStage,
@@ -38,6 +60,7 @@ export default function SettingsPopover({
   previewLoading,
   onChange,
   onDownload,
+  onDownloadFiller,
   onInstallCuda,
   onCancelCuda,
   onRemoveCuda,
@@ -170,6 +193,79 @@ export default function SettingsPopover({
               </button>
             ))}
           </div>
+          <div className="pop-section">
+            <button
+              className="pop-toggle"
+              onClick={() => onChange({ ...settings, remove_fillers: !settings.remove_fillers })}
+            >
+              <span>Remove Fillers (uh/um)</span>
+              <span className={"switch" + (settings.remove_fillers ? " on" : "")}>
+                <span className="knob" />
+              </span>
+            </button>
+            {settings.remove_fillers && (
+              <div className="pop-sub">
+                <div className="pop-sub-row">
+                  <span className="pop-sub-label">Mode</span>
+                  <div className="pop-seg">
+                    {FILLER_MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        className={"pop-seg-btn" + (settings.filler_mode === m.id ? " on" : "")}
+                        onClick={() => onChange({ ...settings, filler_mode: m.id })}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="pop-hint">
+                  {settings.filler_mode === "keep_timing"
+                    ? "Fills with room tone · keeps A/V sync"
+                    : "Cuts audio & video · re-encodes video"}
+                </div>
+                <div className="pop-sub-row">
+                  <span className="pop-sub-label">Safety</span>
+                  <div className="pop-seg">
+                    {FILLER_SENSITIVITIES.map((s) => (
+                      <button
+                        key={s.id}
+                        className={"pop-seg-btn" + (settings.filler_sensitivity === s.id ? " on" : "")}
+                        onClick={() => onChange({ ...settings, filler_sensitivity: s.id })}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {settings.filler_mode === "tight_cut" && (
+                  <button
+                    className="pop-toggle pop-sub-toggle"
+                    onClick={() => onChange({ ...settings, tighten_pauses: !settings.tighten_pauses })}
+                  >
+                    <span>Tighten Pauses (&gt;0.7s)</span>
+                    <span className={"switch" + (settings.tighten_pauses ? " on" : "")}>
+                      <span className="knob" />
+                    </span>
+                  </button>
+                )}
+                {fillerModel && !fillerModel.installed && (
+                  <div className="pop-sub-row pop-sub-dl">
+                    <span className="pop-hint">Model needed ({Math.round(fillerModel.size_mb)} MB)</span>
+                    {fillerModel.downloading ? (
+                      <span className="pop-model-state mono">
+                        {Math.round(fillerModel.progress <= 1 ? fillerModel.progress * 100 : fillerModel.progress)}%
+                      </span>
+                    ) : (
+                      <button className="mini-btn" onClick={onDownloadFiller}>
+                        <Download size={11} /> Download
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </>
       )}
       <div className="pop-section">
@@ -188,6 +284,23 @@ export default function SettingsPopover({
             )}
           </div>
         ))}
+        {fillerModel && (
+          <div className="pop-model">
+            <span className="pop-model-name">{fillerModel.display_name}</span>
+            <span className="pop-model-size mono">{Math.round(fillerModel.size_mb)} MB</span>
+            {fillerModel.installed ? (
+              <span className="pop-model-state">Installed</span>
+            ) : fillerModel.downloading ? (
+              <span className="pop-model-state mono">
+                {Math.round(fillerModel.progress <= 1 ? fillerModel.progress * 100 : fillerModel.progress)}%
+              </span>
+            ) : (
+              <button className="mini-btn" onClick={onDownloadFiller}>
+                <Download size={11} /> Download
+              </button>
+            )}
+          </div>
+        )}
       </div>
       {hardware?.nvidia_detected && (
         <div className="pop-section">

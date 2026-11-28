@@ -2,7 +2,8 @@
 name = "audio-polish"
 version = "0.1.0"
 description = "Dead-simple, local AI voice cleanup for video editors and creators."
-authors = ["Audio Polish Contributors"]
+authors = ["Ethan Visagie"]
+license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
 
 [lib]
@@ -33,3 +34,4 @@ parking_lot = "0.12"
 regex = "1"
 rustfft = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23"] }

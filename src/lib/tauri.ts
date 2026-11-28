@@ -8,6 +8,8 @@ import type {
   CleanResult,
   CudaDownloadProgressEvent,
   ExportSettings,
+  FillerModelDownloadProgressEvent,
+  FillerModelStatus,
   HardwareStatus,
   MediaInfo,
   ModelDownloadProgressEvent,
@@ -37,6 +39,8 @@ export const cancelCudaInstall = () => call<void>("cancel_cuda_install");
 export const removeCudaAccelerator = () => call<HardwareStatus>("remove_cuda_accelerator");
 export const getModelsStatus = () => call<ModelStatus[]>("get_models_status");
 export const downloadModel = (preset: Preset) => call<ModelStatus>("download_model", { preset });
+export const getFillerModelStatus = () => call<FillerModelStatus>("get_filler_model_status");
+export const downloadFillerModel = () => call<FillerModelStatus>("download_filler_model");
 export const getSettings = () => call<ExportSettings>("get_settings");
 export const updateSettings = (settings: ExportSettings) => call<ExportSettings>("update_settings", { settings });
 export const loadMedia = (path: string) => call<MediaInfo>("load_media", { path });
@@ -91,6 +95,8 @@ export const onCleanProgress = (cb: (e: CleanProgressEvent) => void) => on("clea
 export const onPreviewProgress = (cb: (e: PreviewProgressEvent) => void) => on("preview-progress", cb);
 export const onModelDownloadProgress = (cb: (e: ModelDownloadProgressEvent) => void) =>
   on("model-download-progress", cb);
+export const onFillerModelDownloadProgress = (cb: (e: FillerModelDownloadProgressEvent) => void) =>
+  on("filler-model-download-progress", cb);
 export const onCudaDownloadProgress = (cb: (e: CudaDownloadProgressEvent) => void) =>
   on("cuda-download-progress", cb);
 export const onPlaybackPosition = (cb: (e: { position_sec: number; playing: boolean }) => void) =>

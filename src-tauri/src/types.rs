@@ -41,6 +41,41 @@ pub enum OutputLocationMode {
     CleanedSubfolder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillerMode {
+    KeepTiming,
+    TightCut,
+}
+
+impl Default for FillerMode {
+    fn default() -> Self {
+        FillerMode::KeepTiming
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillerSensitivity {
+    Safe,
+    Balanced,
+}
+
+impl Default for FillerSensitivity {
+    fn default() -> Self {
+        FillerSensitivity::Safe
+    }
+}
+
+impl FillerSensitivity {
+    pub fn threshold(self) -> f32 {
+        match self {
+            FillerSensitivity::Safe => 0.90,
+            FillerSensitivity::Balanced => 0.85,
+        }
+    }
+}
+
 fn default_target_lufs() -> f32 {
     -14.0
 }
@@ -54,6 +89,14 @@ pub struct ExportSettings {
     pub dual_track: bool,
     pub wav_only: bool,
     pub models_dir: String,
+    #[serde(default)]
+    pub remove_fillers: bool,
+    #[serde(default)]
+    pub filler_mode: FillerMode,
+    #[serde(default)]
+    pub filler_sensitivity: FillerSensitivity,
+    #[serde(default)]
+    pub tighten_pauses: bool,
 }
 
 impl Default for ExportSettings {
@@ -69,6 +112,10 @@ impl Default for ExportSettings {
             dual_track: false,
             wav_only: false,
             models_dir: default_models.to_string_lossy().to_string(),
+            remove_fillers: false,
+            filler_mode: FillerMode::KeepTiming,
+            filler_sensitivity: FillerSensitivity::Safe,
+            tighten_pauses: false,
         }
     }
 }
@@ -110,6 +157,29 @@ pub struct CleanResult {
     pub backend_used: String,
     pub elapsed_ms: u64,
     pub waveform_clean: Vec<f32>,
+    #[serde(default)]
+    pub fillers_removed: u32,
+    #[serde(default)]
+    pub pauses_tightened: u32,
+    #[serde(default)]
+    pub time_saved_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FillerModelStatus {
+    pub display_name: String,
+    pub installed: bool,
+    pub size_mb: u32,
+    pub path: Option<String>,
+    pub downloading: bool,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FillerModelDownloadProgressEvent {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

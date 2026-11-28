@@ -1,6 +1,8 @@
 export type Preset = "isolate" | "enhance" | "rescue";
 export type ListenMode = "original" | "cleaned" | "noise";
 export type OutputLocationMode = "next_to_source" | "cleaned_subfolder";
+export type FillerMode = "keep_timing" | "tight_cut";
+export type FillerSensitivity = "safe" | "balanced";
 
 export interface ExportSettings {
   output_location: OutputLocationMode;
@@ -9,6 +11,10 @@ export interface ExportSettings {
   dual_track: boolean;
   wav_only: boolean;
   models_dir: string;
+  remove_fillers: boolean;
+  filler_mode: FillerMode;
+  filler_sensitivity: FillerSensitivity;
+  tighten_pauses: boolean;
 }
 
 export interface MediaInfo {
@@ -45,6 +51,24 @@ export interface CleanResult {
   backend_used: string;
   elapsed_ms: number;
   waveform_clean: number[];
+  fillers_removed?: number;
+  pauses_tightened?: number;
+  time_saved_sec?: number;
+}
+
+export interface FillerModelStatus {
+  display_name: string;
+  installed: boolean;
+  size_mb: number;
+  path: string | null;
+  downloading: boolean;
+  progress: number;
+}
+
+export interface FillerModelDownloadProgressEvent {
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress: number;
 }
 
 export interface ModelStatus {

@@ -1,4 +1,4 @@
-use crate::types::{ModelStatus, Preset};
+use crate::types::{FillerModelStatus, ModelStatus, Preset};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
@@ -507,15 +507,20 @@ pub fn find_sample_clip() -> Option<PathBuf> {
     if let Some(x) = exe_dir() {
         c.push(x.join("resources/sample.wav"));
     }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    c.push(manifest_dir.join("resources/sample.wav"));
     if let Ok(x) = std::env::current_dir() {
+        c.push(x.join("src-tauri/resources/sample.wav"));
+        c.push(x.join("resources/sample.wav"));
         c.push(x.join("spike/corpus/neville_60s_48k.wav"));
         c.push(x.join("spike/corpus/neville_10s_48k.wav"));
         if let Some(p) = x.parent() {
+            c.push(p.join("src-tauri/resources/sample.wav"));
             c.push(p.join("spike/corpus/neville_60s_48k.wav"));
             c.push(p.join("spike/corpus/neville_10s_48k.wav"));
         }
     }
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dev = manifest_dir.join("..");
     c.push(dev.join("spike/corpus/neville_60s_48k.wav"));
     c.push(dev.join("spike/corpus/neville_10s_48k.wav"));
     c.into_iter()
@@ -606,6 +611,215 @@ where
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     let _digest = hex::encode(hasher.finalize());
+    crate::media::replace_file_atomic(&part, &dest)?;
+    Ok(dest)
+}
+
+pub const FILLER_MODEL_DISPLAY_NAME: &str = "Filler Detector";
+pub const FILLER_MODEL_SUBDIR: &str = "filler-detector";
+pub const FILLER_MODEL_FILENAME: &str = "filler_detector_int8.onnx";
+pub const FILLER_MODEL_SIZE_MB: u32 = 51;
+pub const FILLER_MODEL_URL: &str =
+    "https://github.com/EthanVisagie/audio-polish/releases/download/v0.1.0/filler_detector_int8.onnx";
+pub const FILLER_MODEL_SHA256: &str =
+    "4c0f0c45c13fa14026a10a9eee2748f7eb7e86cd475b8764ad28cb870577b13c";
+
+fn filler_model_url() -> (String, bool) {
+    match std::env::var("AUDIOPOLISH_FILLER_MODEL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(custom) => (custom, false),
+        None => (FILLER_MODEL_URL.to_string(), true),
+    }
+}
+
+pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(crate::media::normalize_os_path(&p));
+            }
+        }
+    }
+
+    let names: &[&str] = if cfg!(windows) {
+        &["onnxruntime.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libonnxruntime.dylib"]
+    } else {
+        &["libonnxruntime.so"]
+    };
+
+    let mut extra = Vec::new();
+    if let Some(x) = exe_dir() {
+        for n in names {
+            extra.push(x.join("resources/bin").join(n));
+            extra.push(x.join(n));
+        }
+    }
+    if let Ok(c) = std::env::current_dir() {
+        for n in names {
+            extra.push(c.join("src-tauri/resources/bin").join(n));
+            extra.push(c.join("resources/bin").join(n));
+            if let Some(p) = c.parent() {
+                extra.push(p.join("src-tauri/resources/bin").join(n));
+                extra.push(p.join("resources/bin").join(n));
+            }
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for n in names {
+        extra.push(manifest_dir.join("resources/bin").join(n));
+    }
+
+    search_bin(names, &extra).map(|p| crate::media::normalize_os_path(&p))
+}
+
+pub fn find_filler_model_path(models_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![
+        models_dir.join(FILLER_MODEL_SUBDIR).join(FILLER_MODEL_FILENAME),
+        models_dir.join(FILLER_MODEL_FILENAME),
+    ];
+    if let Some(e) = exe_dir() {
+        candidates.push(
+            e.join("resources/models")
+                .join(FILLER_MODEL_SUBDIR)
+                .join(FILLER_MODEL_FILENAME),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(
+            cwd.join("training/filler-detector/out")
+                .join(FILLER_MODEL_FILENAME),
+        );
+        if let Some(p) = cwd.parent() {
+            candidates.push(
+                p.join("training/filler-detector/out")
+                    .join(FILLER_MODEL_FILENAME),
+            );
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("training/filler-detector/out")
+            .join(FILLER_MODEL_FILENAME),
+    );
+    candidates
+        .into_iter()
+        .find(|p| {
+            p.is_file()
+                && std::fs::metadata(p)
+                    .map(|m| m.len() > 1_048_576)
+                    .unwrap_or(false)
+        })
+        .map(|p| crate::media::normalize_os_path(&p))
+}
+
+pub fn get_filler_model_status(models_dir: &Path) -> FillerModelStatus {
+    let path = find_filler_model_path(models_dir);
+    FillerModelStatus {
+        display_name: FILLER_MODEL_DISPLAY_NAME.into(),
+        installed: path.is_some(),
+        size_mb: FILLER_MODEL_SIZE_MB,
+        path: path.map(|x| x.to_string_lossy().into_owned()),
+        downloading: false,
+        progress: 0.0,
+    }
+}
+
+pub async fn download_filler_model<F>(
+    models_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, u64) + Send + Sync,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dest = models_dir
+        .join(FILLER_MODEL_SUBDIR)
+        .join(FILLER_MODEL_FILENAME);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let part = dest.with_extension("onnx.part");
+    let existing = tokio::fs::metadata(&part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let client = reqwest::Client::new();
+    let (url, verify_sha) = filler_model_url();
+    let mut req = client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, "AudioPolish/0.1");
+    if existing > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Filler model download failed with HTTP {}", resp.status()));
+    }
+    let append = existing > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let total = resp.content_length().unwrap_or(0) + if append { existing } else { 0 };
+    let mut hasher = Sha256::new();
+    if append {
+        let mut old = tokio::fs::File::open(&part)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 65_536];
+        let mut remaining = existing;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = old
+                .read(&mut buf[..to_read])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+    }
+    let mut file = if append {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let mut downloaded = if append { existing } else { 0 };
+    let mut stream = resp.bytes_stream();
+    while let Some(item) = stream.next().await {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
+        let bytes = item.map_err(|e| e.to_string())?;
+        file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        hasher.update(&bytes);
+        downloaded += bytes.len() as u64;
+        on_progress(downloaded, total);
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    let digest = hex::encode(hasher.finalize());
+    if verify_sha && !digest.eq_ignore_ascii_case(FILLER_MODEL_SHA256) {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!(
+            "Filler model checksum mismatch (got {digest}). Please retry the download."
+        ));
+    }
     crate::media::replace_file_atomic(&part, &dest)?;
     Ok(dest)
 }

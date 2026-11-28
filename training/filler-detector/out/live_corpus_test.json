@@ -1,0 +1,49 @@
+{
+  "sample.wav": {
+    "duration_s": 10.0,
+    "infer_s": 0.246,
+    "rtf_x": 40.7,
+    "presets": {
+      "0.70": [],
+      "0.85": [],
+      "0.90": []
+    }
+  },
+  "neville_60s": {
+    "duration_s": 60.0,
+    "infer_s": 2.109,
+    "rtf_x": 28.5,
+    "presets": {
+      "0.70": [],
+      "0.85": [],
+      "0.90": []
+    }
+  },
+  "yt_public_domain_3m": {
+    "duration_s": 180.0,
+    "infer_s": 6.566,
+    "rtf_x": 27.4,
+    "presets": {
+      "0.70": [
+        {
+          "start": 11.44,
+          "end": 11.56,
+          "dur_ms": 120,
+          "class": "um",
+          "mean_p": 0.75,
+          "max_p": 0.779
+        },
+        {
+          "start": 11.66,
+          "end": 11.74,
+          "dur_ms": 80,
+          "class": "um",
+          "mean_p": 0.721,
+          "max_p": 0.726
+        }
+      ],
+      "0.85": [],
+      "0.90": []
+    }
+  }
+}

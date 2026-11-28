@@ -112,6 +112,117 @@ pub fn aac_encoder_args(choice: AacEncoderChoice) -> &'static [&'static str] {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoderChoice {
+    Nvenc,
+    VideoToolbox,
+    Libx264,
+}
+
+/// Parse video encoder names from `ffmpeg -hide_banner -encoders` output.
+pub fn parse_ffmpeg_video_encoders(output: &str) -> HashSet<String> {
+    let mut encoders = HashSet::new();
+    let mut in_table = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !in_table {
+            if trimmed.starts_with("------") {
+                in_table = true;
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if flags.starts_with('V') {
+            encoders.insert(name.to_string());
+        }
+    }
+    encoders
+}
+
+fn available_ffmpeg_video_encoders(exe: &Path) -> HashSet<String> {
+    static ENCODERS: OnceLock<parking_lot::Mutex<Option<(PathBuf, HashSet<String>)>>> =
+        OnceLock::new();
+    let cache = ENCODERS.get_or_init(|| parking_lot::Mutex::new(None));
+    {
+        let guard = cache.lock();
+        if let Some((cached_exe, encoders)) = guard.as_ref() {
+            if cached_exe == exe {
+                return encoders.clone();
+            }
+        }
+    }
+    let Ok(out) = command_hidden(&mut Command::new(exe))
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    let parsed = parse_ffmpeg_video_encoders(&String::from_utf8_lossy(&out.stdout));
+    if !parsed.is_empty() {
+        *cache.lock() = Some((exe.to_path_buf(), parsed.clone()));
+    }
+    parsed
+}
+
+pub fn select_video_encoder(os: &str, available: &HashSet<String>) -> VideoEncoderChoice {
+    match os {
+        "windows" | "linux" if available.contains("h264_nvenc") => VideoEncoderChoice::Nvenc,
+        "macos" if available.contains("h264_videotoolbox") => VideoEncoderChoice::VideoToolbox,
+        _ => VideoEncoderChoice::Libx264,
+    }
+}
+
+pub fn video_encoder_args(choice: VideoEncoderChoice) -> &'static [&'static str] {
+    match choice {
+        VideoEncoderChoice::Nvenc => &["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19", "-pix_fmt", "yuv420p"],
+        VideoEncoderChoice::VideoToolbox => &["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"],
+        VideoEncoderChoice::Libx264 => &["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"],
+    }
+}
+
+/// Build an FFmpeg `-filter_complex_script` that trims and concatenates video (and optionally original
+/// audio for dual-track NLE exports) to match exact `keep_segments` timestamps.
+pub fn build_tight_cut_filter_script(
+    segments: &[(f64, f64)],
+    include_orig_audio: bool,
+) -> String {
+    let mut out = String::new();
+    let n = segments.len();
+    for (i, (s, e)) in segments.iter().enumerate() {
+        out.push_str(&format!(
+            "[0:v]trim=start={s:.6}:end={e:.6},setpts=PTS-STARTPTS[v{i}];\n"
+        ));
+    }
+    for i in 0..n {
+        out.push_str(&format!("[v{i}]"));
+    }
+    out.push_str(&format!("concat=n={n}:v=1:a=0[vout]"));
+
+    if include_orig_audio {
+        out.push_str(";\n");
+        for (i, (s, e)) in segments.iter().enumerate() {
+            out.push_str(&format!(
+                "[0:a:0]atrim=start={s:.6}:end={e:.6},asetpts=PTS-STARTPTS[oa{i}];\n"
+            ));
+        }
+        for i in 0..n {
+            out.push_str(&format!("[oa{i}]"));
+        }
+        out.push_str(&format!("concat=n={n}:v=0:a=1[oaout]"));
+    }
+    out.push('\n');
+    out
+}
+
 /// Only apply `-movflags +faststart` to MP4 outputs when the source video is under 150 MB,
 /// avoiding a second full-file write on multi-GB NLE source footage.
 pub fn should_use_faststart(extension: &str, source_size_bytes: Option<u64>) -> bool {
@@ -706,6 +817,13 @@ pub fn resample_wav_soxr(
     run_ffmpeg_cancellable(&mut c, job)
 }
 
+struct ScopedTempFile(PathBuf);
+impl Drop for ScopedTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_export_attempt(
     exe: &Path,
@@ -716,6 +834,8 @@ fn run_export_attempt(
     extension: &str,
     filter: &str,
     aac_choice: AacEncoderChoice,
+    video_choice: Option<VideoEncoderChoice>,
+    filter_script_path: Option<&Path>,
     use_faststart: bool,
     tmp: &Path,
     job: Option<&ActiveJobHandle>,
@@ -723,32 +843,63 @@ fn run_export_attempt(
     let mut c = Command::new(exe);
     c.args(["-i"]).arg(source).args(["-i"]).arg(cleaned_wav);
     if probed.is_video && !settings.wav_only {
-        c.args([
-            "-c:v",
-            "copy",
-            "-map_metadata",
-            "0",
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-        ]);
-        if settings.dual_track {
-            c.args(["-map", "0:a:0"]);
-        }
-        c.args(["-filter:a:0", filter]);
-        if extension == "mp4" {
-            c.args(aac_encoder_args(aac_choice));
-            if use_faststart {
-                c.args(["-movflags", "+faststart"]);
+        if let Some(script_path) = filter_script_path {
+            let vc = video_choice.unwrap_or(VideoEncoderChoice::Libx264);
+            c.arg("-filter_complex_script")
+                .arg(script_path)
+                .args(["-map_metadata", "0", "-map", "[vout]", "-map", "1:a"]);
+            if settings.dual_track {
+                c.args(["-map", "[oaout]"]);
             }
-        } else if extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref()) {
-            c.args(aac_encoder_args(aac_choice));
+            c.args(video_encoder_args(vc));
+            c.args(["-filter:a:0", filter]);
+            if extension == "mp4" || (extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref())) {
+                c.args(aac_encoder_args(aac_choice));
+                if settings.dual_track {
+                    // Filtered secondary track cannot use stream copy; encode cleanly alongside a:0
+                    match aac_choice {
+                        AacEncoderChoice::MediaFoundation => c.args(["-c:a:1", "aac_mf", "-b:a:1", "192k"]),
+                        AacEncoderChoice::AudioToolbox => c.args(["-c:a:1", "aac_at", "-b:a:1", "320k"]),
+                        AacEncoderChoice::NativeFast => c.args(["-c:a:1", "aac", "-aac_coder", "fast", "-b:a:1", "320k"]),
+                    };
+                }
+                if extension == "mp4" && use_faststart {
+                    c.args(["-movflags", "+faststart"]);
+                }
+            } else {
+                c.args(["-c:a:0", "pcm_s24le"]);
+                if settings.dual_track {
+                    c.args(["-c:a:1", "pcm_s24le"]);
+                }
+            }
         } else {
-            c.args(["-c:a:0", "pcm_s24le"]);
-        }
-        if settings.dual_track {
-            c.args(["-c:a:1", "copy"]);
+            c.args([
+                "-c:v",
+                "copy",
+                "-map_metadata",
+                "0",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+            ]);
+            if settings.dual_track {
+                c.args(["-map", "0:a:0"]);
+            }
+            c.args(["-filter:a:0", filter]);
+            if extension == "mp4" {
+                c.args(aac_encoder_args(aac_choice));
+                if use_faststart {
+                    c.args(["-movflags", "+faststart"]);
+                }
+            } else if extension == "mov" && !is_mov_safe_video_codec(probed.video_codec.as_deref()) {
+                c.args(aac_encoder_args(aac_choice));
+            } else {
+                c.args(["-c:a:0", "pcm_s24le"]);
+            }
+            if settings.dual_track {
+                c.args(["-c:a:1", "copy"]);
+            }
         }
     } else {
         c.args(["-map", "1:a", "-af", filter, "-c:a", "pcm_s24le", "-ar", "48000"]);
@@ -763,6 +914,7 @@ pub fn export_final_media(
     probed: &ProbedMedia,
     settings: &ExportSettings,
     out_path: &Path,
+    video_keep_segments: Option<&[(f64, f64)]>,
     job: Option<&ActiveJobHandle>,
 ) -> Result<PathBuf, String> {
     let parent = out_path.parent().ok_or("Output has no parent")?;
@@ -789,6 +941,22 @@ pub fn export_final_media(
         "alimiter=limit=-1dB:attack=5:release=50:level=disabled".to_string()
     };
 
+    let cut_video_segments = if probed.is_video && !settings.wav_only {
+        video_keep_segments.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let _script_guard = if let Some(segs) = cut_video_segments {
+        let script_path = std::env::temp_dir().join(format!("ap_cut_{}.fc.txt", Uuid::new_v4()));
+        let script_body = build_tight_cut_filter_script(segs, settings.dual_track);
+        fs::write(&script_path, script_body).map_err(|e| e.to_string())?;
+        Some(ScopedTempFile(script_path))
+    } else {
+        None
+    };
+    let script_ref = _script_guard.as_ref().map(|g| g.0.as_path());
+
     let uses_aac = probed.is_video
         && !settings.wav_only
         && (extension == "mp4"
@@ -801,6 +969,12 @@ pub fn export_final_media(
     } else {
         AacEncoderChoice::NativeFast
     };
+    let primary_video = if script_ref.is_some() {
+        let venc = available_ffmpeg_video_encoders(&exe);
+        Some(select_video_encoder(std::env::consts::OS, &venc))
+    } else {
+        None
+    };
 
     let mut result = run_export_attempt(
         &exe,
@@ -811,17 +985,17 @@ pub fn export_final_media(
         &extension,
         &filter,
         primary_aac,
+        primary_video,
+        script_ref,
         use_faststart,
         &tmp,
         job,
     );
 
     let was_cancelled = job.map_or(false, |h| h.cancel.load(AtomicOrdering::Relaxed));
-    if result.is_err()
-        && !was_cancelled
-        && uses_aac
-        && primary_aac != AacEncoderChoice::NativeFast
-    {
+    let can_fallback_video = primary_video.map_or(false, |v| v != VideoEncoderChoice::Libx264);
+    let can_fallback_aac = uses_aac && primary_aac != AacEncoderChoice::NativeFast;
+    if result.is_err() && !was_cancelled && (can_fallback_video || can_fallback_aac) {
         let _ = fs::remove_file(&tmp);
         result = run_export_attempt(
             &exe,
@@ -832,6 +1006,8 @@ pub fn export_final_media(
             &extension,
             &filter,
             AacEncoderChoice::NativeFast,
+            if script_ref.is_some() { Some(VideoEncoderChoice::Libx264) } else { None },
+            script_ref,
             use_faststart,
             &tmp,
             job,
@@ -845,17 +1021,15 @@ pub fn export_final_media(
     replace_file_atomic(&tmp, out_path)?;
     Ok(normalize_os_path(out_path))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn settings(m: OutputLocationMode) -> ExportSettings {
         ExportSettings {
             output_location: m,
-            auto_level: false,
-            target_lufs: -14.0,
-            dual_track: false,
-            wav_only: false,
             models_dir: String::new(),
+            ..ExportSettings::default()
         }
     }
     #[test]
@@ -1051,5 +1225,29 @@ Encoders:
             aac_encoder_args(AacEncoderChoice::NativeFast),
             &["-c:a:0", "aac", "-aac_coder", "fast", "-b:a:0", "320k"]
         );
+    }
+
+    #[test]
+    fn video_encoder_selection_and_tight_cut_filter_script() {
+        let sample = "Encoders:
+ V..... = Video
+ ------
+ V....D libx264              H.264
+ V....D h264_nvenc           NVIDIA NVENC H.264
+ V....D h264_videotoolbox    VideoToolbox H.264
+";
+        let parsed = parse_ffmpeg_video_encoders(sample);
+        assert_eq!(select_video_encoder("windows", &parsed), VideoEncoderChoice::Nvenc);
+        assert_eq!(select_video_encoder("macos", &parsed), VideoEncoderChoice::VideoToolbox);
+        assert_eq!(select_video_encoder("windows", &HashSet::new()), VideoEncoderChoice::Libx264);
+
+        let script = build_tight_cut_filter_script(&[(0.0, 2.5), (3.1, 8.0)], false);
+        assert!(script.contains("[0:v]trim=start=0.000000:end=2.500000,setpts=PTS-STARTPTS[v0];"));
+        assert!(script.contains("[v0][v1]concat=n=2:v=1:a=0[vout]"));
+        assert!(!script.contains("[oaout]"));
+
+        let dual = build_tight_cut_filter_script(&[(0.0, 2.5), (3.1, 8.0)], true);
+        assert!(dual.contains("[0:a:0]atrim=start=0.000000:end=2.500000,asetpts=PTS-STARTPTS[oa0];"));
+        assert!(dual.contains("[oa0][oa1]concat=n=2:v=0:a=1[oaout]"));
     }
 }

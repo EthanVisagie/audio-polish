@@ -84,9 +84,23 @@ export default function DoneView({
 
   const secs = Math.max(0, result.elapsed_ms / 1000);
   const rt = secs > 0.05 ? result.duration_sec / secs : 0;
+  const fillersRemoved = result.fillers_removed ?? 0;
+  const pausesTightened = result.pauses_tightened ?? 0;
+  const timeSaved = result.time_saved_sec ?? 0;
+  const fillerParts: string[] = [];
+  if (fillersRemoved > 0) {
+    fillerParts.push(`${fillersRemoved} ${fillersRemoved === 1 ? "filler" : "fillers"}`);
+  }
+  if (pausesTightened > 0) {
+    fillerParts.push(`${pausesTightened} ${pausesTightened === 1 ? "pause" : "pauses"}`);
+  }
+  if (timeSaved >= 0.1) {
+    fillerParts.push(`${timeSaved.toFixed(1)}s trimmed`);
+  }
   const stats =
     `${fmt(result.duration_sec)} cleaned in ${fmtElapsed(secs)}` +
-    (rt >= 1 ? ` · ${rt >= 10 ? Math.round(rt) : rt.toFixed(1)}× realtime` : "");
+    (rt >= 1 ? ` · ${rt >= 10 ? Math.round(rt) : rt.toFixed(1)}× realtime` : "") +
+    (fillerParts.length ? ` · ${fillerParts.join(" · ")}` : "");
 
   return (
     <div className="done">
